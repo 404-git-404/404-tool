@@ -403,6 +403,13 @@ t_preseed() {
   if grep -Fq 'get_ipaddress' "$work/preseed-dhcp.cfg"; then fail 'dhcp preseed has static address'; fi
 }
 expect_ok 'preseed contains the required entries' t_preseed
+grep -Fxq 'd-i mirror/http/hostname string deb.debian.org' "$work/preseed.cfg" || fail 'preseed mirror hostname'
+# Byte-for-byte snapshot of both fixture preseeds (taken from main before the mirror host became
+# REINSTALL_INSTALLER_MIRROR_HOST). Update these hashes only for an intended preseed change.
+[[ "$(sha256sum <"$work/preseed.cfg" | cut -d' ' -f1)" == 75f19e834f985c4880982a4d9323bc740e2a4f75fe25f5ce56955fb145a5e70c ]] ||
+  fail 'static preseed differs from the snapshot'
+[[ "$(sha256sum <"$work/preseed-dhcp.cfg" | cut -d' ' -f1)" == e6b67d1e25653a51fbcd988acdcc6bf23d341523138d5143faaaa1f354c2d90d ]] ||
+  fail 'dhcp preseed differs from the snapshot'
 
 t_net_env() {
   use_host
@@ -954,6 +961,88 @@ grep -Fxq 'apt-get -y autoremove --purge' "$work/in-target.log" || fail 'finish 
 [[ "$(grep -c -- '--pass-stdout dpkg-query' "$work/in-target.log")" == 12 ]] || fail 'finish hook did not query all 12 packages'
 grep -Fq 'purge failed (rc=100), continuing' "$work/syslog" || fail 'finish hook did not log the purge failure'
 
+# early.sh net: IPv6 is disabled for the installer before and after the MAC wait, never failing.
+[[ "$(grep -Fxc '        disable_installer_ipv6 /proc/sys/net/ipv6/conf' "$gen/early.sh")" == 2 ]] || fail 'early.sh must disable IPv6 exactly twice'
+awk '
+  /^    net\)$/ {n=NR}
+  n && !k && /^        disable_installer_ipv6 \/proc\/sys\/net\/ipv6\/conf$/ { if (!c1) c1=NR; else c2=NR }
+  n && !w && /while \[ "\$i" -lt 15 \]/ {w=NR}
+  n && !d && /^        done$/ {d=NR}
+  n && !l && /global IPv6 addresses left/ {l=NR}
+  n && !f && /^        if \[ -n "\$v4_if" \]; then$/ {f=NR}
+  /^    check\)$/ {k=NR}
+  END {exit !(n && c1 && w && d && c2 && l && f && k && n < c1 && c1 < w && w < d && d < c2 && c2 < l && l < f && f < k)}
+' "$gen/early.sh" || fail 'early.sh net: IPv6 disable calls not before and after the MAC loop'
+# The function itself, cut from the generated early.sh, under set -eu with sh and dash.
+sh_fn() { awk -v f="$1() {" '$0 == f {p=1} p {print} p && $0 == "}" {exit}' "$gen/early.sh"; }
+{
+  printf 'set -eu\n'
+  sh_fn log_msg
+  sh_fn disable_installer_ipv6
+  printf 'disable_installer_ipv6 "$1"\necho "rc=$?"\n'
+} >"$work/disable-ipv6.sh"
+grep -Fxq 'disable_installer_ipv6() {' "$work/disable-ipv6.sh" || fail 'disable_installer_ipv6 not found in early.sh'
+conf_tree() {
+  local d
+  rm -rf -- "$1"
+  for d in default all eth0 eth1; do mkdir -p "$1/$d"; printf '0\n' >"$1/$d/disable_ipv6"; done
+}
+v6_shells=(sh)
+if command -v dash >/dev/null 2>&1; then v6_shells+=(dash); fi
+for v6_sh in "${v6_shells[@]}"; do
+  conf="$work/v6conf-$v6_sh"
+  conf_tree "$conf"
+  out=$(PATH="$fake:$PATH" FAKE_SYSLOG="$work/syslog" "$v6_sh" "$work/disable-ipv6.sh" "$conf" 2>&1) || fail "$v6_sh: disable_installer_ipv6 exited: $out"
+  [[ "$out" == rc=0 ]] || fail "$v6_sh: disable_installer_ipv6 output: $out"
+  for d in default all eth0 eth1; do [[ "$(cat "$conf/$d/disable_ipv6")" == 1 ]] || fail "$v6_sh: $d/disable_ipv6 not 1"; done
+  out=$(PATH="$fake:$PATH" FAKE_SYSLOG="$work/syslog" "$v6_sh" "$work/disable-ipv6.sh" "$work/no-such-conf" 2>&1) || fail "$v6_sh: missing conf root exited"
+  [[ "$out" == $'404-reinstall: early net: IPv6 not available in installer kernel, nothing to disable\nrc=0' ]] || fail "$v6_sh: missing conf root output: $out"
+  conf_tree "$conf"
+  rm -f -- "$conf/eth0/disable_ipv6"
+  mkdir -- "$conf/eth0/disable_ipv6"
+  out=$(PATH="$fake:$PATH" FAKE_SYSLOG="$work/syslog" "$v6_sh" "$work/disable-ipv6.sh" "$conf" 2>&1) || fail "$v6_sh: unwritable entry exited: $out"
+  [[ "$out" == "404-reinstall: early net: failed to write $conf/eth0/disable_ipv6"$'\nrc=0' ]] || fail "$v6_sh: unwritable entry output: $out"
+  for d in default all eth1; do [[ "$(cat "$conf/$d/disable_ipv6")" == 1 ]] || fail "$v6_sh: $d/disable_ipv6 not written after a failure"; done
+done
+
+# The whole net branch with its paths moved into $work: the NIC (MAC and IPv6 conf) only appears
+# during the first one-second wait, so only the second disable call can cover it.
+early_root="$work/early-net"
+rm -rf -- "$early_root"
+mkdir -p "$early_root/bin" "$early_root/sys"
+sed -e "s|/404/net.env|$early_root/net.env|" -e "s|/proc/sys/net/ipv6/conf|$early_root/conf|g" -e "s|/sys/class/net|$early_root/sys|g" \
+  "$gen/early.sh" >"$early_root/early.sh"
+printf "IPV4_MAC='02:00:00:00:00:01'\nIPV4_IFACE_OLD='ens3'\n" >"$early_root/net.env"
+cat >"$early_root/bin/sleep" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >>"$early_root/sleep.log"
+mkdir -p "$early_root/sys/eth0" "$early_root/conf/eth0"
+printf '02:00:00:00:00:01\n' >"$early_root/sys/eth0/address"
+[ -e "$early_root/conf/eth0/disable_ipv6" ] || printf '0\n' >"$early_root/conf/eth0/disable_ipv6"
+EOF
+cat >"$early_root/bin/ip" <<'EOF'
+#!/bin/sh
+[ "$FAKE_IP" = fail ] && exit 1
+printf '2: eth0: <BROADCAST,UP>\n    inet6 2001:db8:1::a/64 scope global dynamic\n       valid_lft 86000sec\n    inet6 2001:db8:1::b/64 scope global\n'
+EOF
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/debconf.log"\n' "$early_root" >"$early_root/bin/debconf-set"
+printf '#!/bin/sh\nexit 0\n' >"$early_root/bin/logger"
+chmod +x "$early_root/bin/"*
+for v6_sh in "${v6_shells[@]}"; do
+  for fake_ip in two fail; do
+    rm -rf -- "$early_root/conf" "$early_root/sys/eth0" "$early_root/sleep.log" "$early_root/debconf.log"
+    for d in default all lo; do mkdir -p "$early_root/conf/$d"; printf '0\n' >"$early_root/conf/$d/disable_ipv6"; done
+    out=$(FAKE_IP=$fake_ip PATH="$early_root/bin:$PATH" "$v6_sh" "$early_root/early.sh" net 2>&1) || fail "$v6_sh early.sh net exited: $out"
+    for d in default all lo eth0; do [[ "$(cat "$early_root/conf/$d/disable_ipv6")" == 1 ]] || fail "$v6_sh early.sh net: $d not disabled"; done
+    [[ "$(cat "$early_root/sleep.log")" == 1 ]] || fail "$v6_sh early.sh net: MAC loop did not wait once"
+    [[ "$(cat "$early_root/debconf.log")" == 'netcfg/choose_interface eth0' ]] || fail "$v6_sh early.sh net: interface choice"
+    if [[ "$fake_ip" == two ]]; then expected=2; else expected=unknown; fi
+    grep -Fxq "404-reinstall: early net: IPv6 disabled for installer; global IPv6 addresses left: $expected" <<<"$out" ||
+      fail "$v6_sh early.sh net ($fake_ip): $out"
+    awk '/IPv6 disabled for installer/ {a=NR} /matched IPv4 MAC/ {m=NR} END {exit !(a && m && a < m)}' <<<"$out" || fail "$v6_sh early.sh net: log order"
+  done
+done
+
 # ---- 12. review follow-ups ----------------------------------------------------
 
 # Space-joined logs even though the script runs with IFS=$'\n\t'.
@@ -1201,7 +1290,7 @@ t_preflight() {
   unset VPS_INIT_REINSTALL_TEST VPS_INIT_REINSTALL_KEYS_FILE
   REINSTALL_AUTHORIZED_KEYS=$1
   shift
-  for check in leftover system virt firmware memory disk grub kexec tools boot_space ipv4 ipv6 identity; do
+  for check in leftover system virt firmware memory disk grub kexec tools boot_space ipv4 ipv6 installer_mirror identity; do
     eval "reinstall_check_$check() { log 'check $check'; }"
   done
   reinstall_fail() { [[ "$*" == '必须以 root 身份运行' ]] || die "无法重装：$*"; }
@@ -1217,6 +1306,86 @@ if grep -Fq '粘贴' "$work/last.out" || [[ -s "$work/paste.prompts" ]]; then fa
 expect_ok 'preflight without a usable key: paste after the checks' t_preflight "$work/ak-command" "$paste_pub" y
 awk '/check identity/ {i=NR} /本机 root 没有可用的 SSH 公钥/ {p=NR} /重装环境检查全部通过/ {d=NR} END {exit !(i && p && d && i < p && p < d)}' "$work/last.out" ||
   fail 'paste not between the identity check and the end of the preflight'
+
+# ---- installer mirror over IPv4 (read-only preflight check) ----------------------
+# MIRROR_REPLIES holds one "rc|stderr|-w line" per curl call, in order. curl runs inside a command
+# substitution, so the call count lives in the log file rather than in a variable.
+mirror_fakes() {
+  : >"$work/mirror-curl.log"
+  : >"$work/mirror-sleep.log"
+  curl() {
+    local n rc err wline
+    printf '[%s]' "$@" >>"$work/mirror-curl.log"
+    printf '\n' >>"$work/mirror-curl.log"
+    n=$(grep -c '' "$work/mirror-curl.log")
+    (( n <= ${#MIRROR_REPLIES[@]} )) || fail "unexpected curl call $n"
+    IFS='|' read -r rc err wline <<<"${MIRROR_REPLIES[n - 1]}"
+    if [[ -n "$err" ]]; then printf '%s\n' "$err" >&2; fi
+    printf '%s' "$wline"
+    return "$rc"
+  }
+  sleep() { printf '%s\n' "$*" >>"$work/mirror-sleep.log"; }
+}
+t_mirror() {
+  MIRROR_REPLIES=("$@")
+  mirror_fakes
+  reinstall_check_installer_mirror
+}
+mirror_calls() { grep -c '' "$work/mirror-curl.log" || true; }
+mirror_sleeps() { grep -c '' "$work/mirror-sleep.log" || true; }
+mirror_url=$(source "$work/installer"; trap - EXIT ERR HUP INT TERM; printf 'http://deb.debian.org/debian/dists/%s/Release' "$REINSTALL_SUITE")
+[[ "$mirror_url" == http://deb.debian.org/debian/dists/trixie/Release ]] || fail "mirror URL fixture: $mirror_url"
+mirror_fail_prefix='无法重装：安装器只能用 IPv4 从 http://deb.debian.org 下载，当前用 IPv4 访问失败（'
+mirror_fail_suffix='）。为避免安装中途卡住，已中止，磁盘未改动'
+
+expect_ok 'installer mirror: first try passes' t_mirror '0||200 1234 0.052'
+grep -Fq '安装器下载源连通正常（IPv4，http://deb.debian.org，用时 0.052 秒）' "$work/last.out" || fail 'mirror pass log'
+[[ "$(mirror_calls)" == 1 && "$(mirror_sleeps)" == 0 ]] || fail 'mirror pass: retried or slept'
+[[ "$(cat "$work/mirror-curl.log")" == "[--disable][-4][--noproxy][*][--proto][=http][-sS][-o][/dev/null][--connect-timeout][10][--max-time][30][-w][%{http_code} %{size_download} %{time_total}][$mirror_url]" ]] ||
+  fail "mirror curl arguments: $(cat "$work/mirror-curl.log")"
+if grep -Eq '\[(-L|--location)\]' "$work/mirror-curl.log"; then fail 'mirror probe follows redirects'; fi
+
+expect_ok 'installer mirror: second try passes' t_mirror '7|curl: (7) Failed to connect to deb.debian.org port 80 after 3 ms: Could not connect to server|000 0 0.003' '0||200 5678 0.4'
+[[ "$(mirror_calls)" == 2 && "$(cat "$work/mirror-sleep.log")" == 3 ]] || fail 'mirror retry: not exactly one sleep 3 between two calls'
+grep -Fq '安装器下载源连通正常（IPv4，http://deb.debian.org，用时 0.4 秒）' "$work/last.out" || fail 'mirror retry pass log'
+if grep -Fq 'Failed to connect' "$work/last.out"; then fail 'mirror retry printed the first error'; fi
+[[ "$(sort -u "$work/mirror-curl.log" | grep -c '')" == 1 ]] || fail 'mirror retry used different arguments'
+
+expect_die 'installer mirror: both tries fail (last curl error shown)' \
+  "${mirror_fail_prefix}curl: (6) Could not resolve host: deb.debian.org${mirror_fail_suffix}" \
+  t_mirror '28|curl: (28) Connection timed out after 10001 milliseconds|000 0 10.0' '6|curl: (6) Could not resolve host: deb.debian.org|000 0 0.01'
+[[ "$(mirror_calls)" == 2 && "$(mirror_sleeps)" == 1 ]] || fail 'mirror failure: call or sleep count'
+if grep -Fq 'Connection timed out' "$work/last.out"; then fail 'mirror failure shows the first error instead of the last'; fi
+expect_die 'installer mirror: curl error without a message' "${mirror_fail_prefix}curl 退出码 7${mirror_fail_suffix}" t_mirror '7||000 0 0.0' '7||000 0 0.0'
+expect_die 'installer mirror: HTTP 301 is a failure' "${mirror_fail_prefix}HTTP 301，大小 162 字节${mirror_fail_suffix}" t_mirror '0||301 162 0.02' '0||301 162 0.02'
+expect_die 'installer mirror: HTTP 404 is a failure' "${mirror_fail_prefix}HTTP 404，大小 300 字节${mirror_fail_suffix}" t_mirror '0||404 300 0.02' '0||404 300 0.02'
+expect_die 'installer mirror: HTTP 200 with an empty body is a failure' "${mirror_fail_prefix}HTTP 200，大小 0 字节${mirror_fail_suffix}" t_mirror '0||200 0 0.02' '0||200 0 0.02'
+expect_die 'installer mirror: a 404 after a curl error reports the 404' "${mirror_fail_prefix}HTTP 404，大小 300 字节${mirror_fail_suffix}" t_mirror '7|curl: (7) refused|000 0 0.0' '0||404 300 0.02'
+
+# The probe runs between the IPv6 and identity checks, and a failure stops the whole run before
+# any later check, download or file under /boot.
+(source "$work/installer"; trap - EXIT ERR HUP INT TERM; declare -f reinstall_preflight) | awk '/reinstall_check_ipv6/ {v=NR} /reinstall_check_installer_mirror/ {m=NR} /reinstall_check_identity/ {i=NR} END {exit !(v && m && i && v < m && m < i)}' ||
+  fail 'mirror check is not between the IPv6 and identity checks'
+t_mirror_flow() {
+  local check
+  unset VPS_INIT_REINSTALL_TEST VPS_INIT_REINSTALL_KEYS_FILE
+  use_paths "$work/mirror-flow"
+  REINSTALL_AUTHORIZED_KEYS="$work/ak-mixed"
+  for check in leftover system virt firmware memory disk grub kexec tools boot_space ipv4 ipv6 identity; do
+    eval "reinstall_check_$check() { log 'check $check'; }"
+  done
+  reinstall_fail() { [[ "$*" == '必须以 root 身份运行' ]] || die "无法重装：$*"; }
+  reinstall_confirm() { :; }
+  MIRROR_REPLIES=('0||404 300 0.02' '0||404 300 0.02')
+  mirror_fakes
+  reinstall_preflight
+  run_reinstall
+}
+expect_die 'installer mirror failure stops the run' "${mirror_fail_prefix}HTTP 404，大小 300 字节${mirror_fail_suffix}" t_mirror_flow
+[[ "$(mirror_calls)" == 2 ]] || fail 'downloads ran after the mirror check failed'
+grep -Fq 'check ipv6' "$work/last.out" || fail 'mirror flow: earlier checks not run'
+if grep -Fq 'check identity' "$work/last.out" || grep -Fq '重装环境检查全部通过' "$work/last.out"; then fail 'checks continued after the mirror failure'; fi
+[[ "$(cd "$work/mirror-flow" && find . -mindepth 1 | sort | tr '\n' ' ')" == './boot ./boot/grub ./sys ' ]] || fail 'mirror failure wrote files'
 
 expect_ok 'paste: missing file, valid key, y' t_paste "$work/no-such-ak" "$paste_pub" y
 grep -Fq "本机 root 没有可用的 SSH 公钥（不存在可读的 $work/no-such-ak）。" "$work/last.out" || fail 'paste intro reason'
