@@ -98,7 +98,7 @@ grep -Eq '^\[ERROR\] ' "$work/die.err" || fail 'die output did not start with [E
 # [1] report: the IPv6 hint follows the network stack row only when auto detection found the
 # address or the default route missing; a working address and route without HTTPS do not count.
 report_ipv6_hint() {
-  local request=$1 address=$2 route=$3
+  local fx_request=$1 fx_address=$2 fx_route=$3
   (
     export NO_COLOR=1 TERM=xterm-256color
     # shellcheck disable=SC1091
@@ -113,11 +113,11 @@ report_ipv6_hint() {
     sysctl() { if [[ "$2" == kernel.printk ]]; then printf '4\t4\t1\t7\n'; else echo bbr; fi; }
     security_updates_enabled() { return 0; }
     verify_ipv4_policy() { IPV4_POLICY_STATUS='PASS（fixture）'; }
-    ipv6_global_present() { [[ "$address" == yes ]]; }
-    ipv6_route_present() { [[ "$route" == yes ]]; }
+    ipv6_global_present() { [[ "$fx_address" == yes ]]; }
+    ipv6_route_present() { [[ "$fx_route" == yes ]]; }
     ipv6_https_works() { return 1; }
-    NETWORK_REQUEST=$request
-    if [[ "$request" == auto ]]; then
+    NETWORK_REQUEST=$fx_request
+    if [[ "$fx_request" == auto ]]; then
       detect_ipv6_stack >/dev/null
     else
       NETWORK_STACK=ipv4 IPV6_CONFIG_MISSING=true
