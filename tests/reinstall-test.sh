@@ -1020,23 +1020,43 @@ mkdir -p "$early_root/sys/eth0" "$early_root/conf/eth0"
 printf '02:00:00:00:00:01\n' >"$early_root/sys/eth0/address"
 [ -e "$early_root/conf/eth0/disable_ipv6" ] || printf '0\n' >"$early_root/conf/eth0/disable_ipv6"
 EOF
-cat >"$early_root/bin/ip" <<'EOF'
+# FAKE_IP: two (two global addresses), fail (ip exits 1), empty (succeeds, prints nothing), none
+# (no ip on PATH). PATH holds only the fakes and the few real tools the net branch needs, so the
+# host's own ip can never be found.
+mkdir -p "$early_root/tools"
+for tool in tr grep mkdir; do
+  tool_path=$(command -v "$tool") || fail "$tool is required"
+  ln -s "$tool_path" "$early_root/tools/$tool"
+done
+cat >"$early_root/bin/ip.fake" <<'EOF'
 #!/bin/sh
 [ "$FAKE_IP" = fail ] && exit 1
+[ "$FAKE_IP" = empty ] && exit 0
 printf '2: eth0: <BROADCAST,UP>\n    inet6 2001:db8:1::a/64 scope global dynamic\n       valid_lft 86000sec\n    inet6 2001:db8:1::b/64 scope global\n'
 EOF
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s/debconf.log"\n' "$early_root" >"$early_root/bin/debconf-set"
 printf '#!/bin/sh\nexit 0\n' >"$early_root/bin/logger"
 chmod +x "$early_root/bin/"*
 for v6_sh in "${v6_shells[@]}"; do
-  for fake_ip in two fail; do
-    rm -rf -- "$early_root/conf" "$early_root/sys/eth0" "$early_root/sleep.log" "$early_root/debconf.log"
+  for fake_ip in two fail empty none; do
+    rm -rf -- "$early_root/conf" "$early_root/sys/eth0" "$early_root/sleep.log" "$early_root/debconf.log" "$early_root/bin/ip"
+    if [[ "$fake_ip" != none ]]; then cp -- "$early_root/bin/ip.fake" "$early_root/bin/ip"; fi
     for d in default all lo; do mkdir -p "$early_root/conf/$d"; printf '0\n' >"$early_root/conf/$d/disable_ipv6"; done
-    out=$(FAKE_IP=$fake_ip PATH="$early_root/bin:$PATH" "$v6_sh" "$early_root/early.sh" net 2>&1) || fail "$v6_sh early.sh net exited: $out"
+    # Absolute shell path: bash looks the command up through the prefix PATH assignment.
+    v6_sh_path=$(command -v "$v6_sh")
+    if [[ "$fake_ip" == none ]] && PATH="$early_root/bin:$early_root/tools" "$v6_sh_path" -c 'command -v ip' >/dev/null 2>&1; then
+      fail "$v6_sh: ip still found on the restricted PATH"
+    fi
+    out=$(FAKE_IP=$fake_ip PATH="$early_root/bin:$early_root/tools" "$v6_sh_path" "$early_root/early.sh" net 2>&1) ||
+      fail "$v6_sh early.sh net ($fake_ip) exited: $out"
     for d in default all lo eth0; do [[ "$(cat "$early_root/conf/$d/disable_ipv6")" == 1 ]] || fail "$v6_sh early.sh net: $d not disabled"; done
     [[ "$(cat "$early_root/sleep.log")" == 1 ]] || fail "$v6_sh early.sh net: MAC loop did not wait once"
     [[ "$(cat "$early_root/debconf.log")" == 'netcfg/choose_interface eth0' ]] || fail "$v6_sh early.sh net: interface choice"
-    if [[ "$fake_ip" == two ]]; then expected=2; else expected=unknown; fi
+    case "$fake_ip" in
+      two) expected=2 ;;
+      empty) expected=0 ;;
+      *) expected=unknown ;;
+    esac
     grep -Fxq "404-reinstall: early net: IPv6 disabled for installer; global IPv6 addresses left: $expected" <<<"$out" ||
       fail "$v6_sh early.sh net ($fake_ip): $out"
     awk '/IPv6 disabled for installer/ {a=NR} /matched IPv4 MAC/ {m=NR} END {exit !(a && m && a < m)}' <<<"$out" || fail "$v6_sh early.sh net: log order"
@@ -1339,7 +1359,7 @@ mirror_fail_prefix='无法重装：安装器只能用 IPv4 从 http://deb.debian
 mirror_fail_suffix='）。为避免安装中途卡住，已中止，磁盘未改动'
 
 expect_ok 'installer mirror: first try passes' t_mirror '0||200 1234 0.052'
-grep -Fq '安装器下载源连通正常（IPv4，http://deb.debian.org，用时 0.052 秒）' "$work/last.out" || fail 'mirror pass log'
+grep -Fq '安装器下载源连通正常（IPv4，http://deb.debian.org，用时 0.1 秒）' "$work/last.out" || fail 'mirror pass log'
 [[ "$(mirror_calls)" == 1 && "$(mirror_sleeps)" == 0 ]] || fail 'mirror pass: retried or slept'
 [[ "$(cat "$work/mirror-curl.log")" == "[--disable][-4][--noproxy][*][--proto][=http][-sS][-o][/dev/null][--connect-timeout][10][--max-time][30][-w][%{http_code} %{size_download} %{time_total}][$mirror_url]" ]] ||
   fail "mirror curl arguments: $(cat "$work/mirror-curl.log")"
@@ -1360,6 +1380,15 @@ expect_die 'installer mirror: curl error without a message' "${mirror_fail_prefi
 expect_die 'installer mirror: HTTP 301 is a failure' "${mirror_fail_prefix}HTTP 301，大小 162 字节${mirror_fail_suffix}" t_mirror '0||301 162 0.02' '0||301 162 0.02'
 expect_die 'installer mirror: HTTP 404 is a failure' "${mirror_fail_prefix}HTTP 404，大小 300 字节${mirror_fail_suffix}" t_mirror '0||404 300 0.02' '0||404 300 0.02'
 expect_die 'installer mirror: HTTP 200 with an empty body is a failure' "${mirror_fail_prefix}HTTP 200，大小 0 字节${mirror_fail_suffix}" t_mirror '0||200 0 0.02' '0||200 0 0.02'
+expect_die 'installer mirror: rc 0 with an empty -w line is a failure' "${mirror_fail_prefix}HTTP 无，大小 0 字节${mirror_fail_suffix}" t_mirror '0||' '0||'
+expect_die 'installer mirror: a non-numeric size is a failure' "${mirror_fail_prefix}HTTP 200，大小 abc 字节${mirror_fail_suffix}" t_mirror '0||200 abc 0.02' '0||200 abc 0.02'
+# The duration is shown with one decimal place, or as 未知 when curl gives none.
+expect_ok 'installer mirror: missing time_total still passes' t_mirror '0||200 1234'
+grep -Fq '安装器下载源连通正常（IPv4，http://deb.debian.org，用时 未知 秒）' "$work/last.out" || fail 'mirror pass log without time_total'
+expect_ok 'installer mirror: time_total rounded to one decimal' t_mirror '0||200 1234 3.104932'
+grep -Fq '安装器下载源连通正常（IPv4，http://deb.debian.org，用时 3.1 秒）' "$work/last.out" || fail 'mirror pass log rounding'
+expect_ok 'installer mirror: integer time_total' t_mirror '0||200 1234 3'
+grep -Fq '用时 3.0 秒）' "$work/last.out" || fail 'mirror pass log with an integer time_total'
 expect_die 'installer mirror: a 404 after a curl error reports the 404' "${mirror_fail_prefix}HTTP 404，大小 300 字节${mirror_fail_suffix}" t_mirror '7|curl: (7) refused|000 0 0.0' '0||404 300 0.02'
 
 # The probe runs between the IPv6 and identity checks, and a failure stops the whole run before

@@ -6461,6 +6461,11 @@ reinstall_check_installer_mirror() {
     code='' size='' took=''
     IFS=' ' read -r rc code size took <<<"${combined##*$'\n'}" || true
     if [[ "$rc" == 0 && "$code" == 200 && "$size" =~ ^[0-9]+$ ]] && (( 10#$size > 0 )); then
+      if [[ "$took" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        printf -v took '%.1f' "$took"
+      else
+        took='未知'
+      fi
       log "安装器下载源连通正常（IPv4，http://$REINSTALL_INSTALLER_MIRROR_HOST，用时 ${took} 秒）"
       return 0
     fi
