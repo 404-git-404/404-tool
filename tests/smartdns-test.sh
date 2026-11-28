@@ -482,13 +482,17 @@ done
   cloudflare=400 google=60
   check_ipv6 dual 2
   grep -Fq 'curl 60' "$TEST_TMP/ipv6-detect.log"
+  assert_eq false "$IPV6_CONFIG_MISSING" 'dual stack: IPv6 configuration present'
   cloudflare=7
   check_ipv6 ipv4 2
+  assert_eq false "$IPV6_CONFIG_MISSING" 'address and route present, only HTTPS fails'
   addresses=$'    inet6 fd00::1/64 scope global\n    inet6 2001:db8::1/64 scope global tentative'
   check_ipv6 ipv4 0
+  assert_eq true "$IPV6_CONFIG_MISSING" 'no usable global address'
   addresses='    inet6 2001:db8::1/64 scope global'
   routes=$'unreachable default dev lo\ndefault via fe80::1 dev eth0 linkdown'
   check_ipv6 ipv4 0
+  assert_eq true "$IPV6_CONFIG_MISSING" 'no usable default route'
   for mode in ipv4 dual; do
     INSTALL_MODE='' NETWORK_REQUEST=auto
     parse_args --smartdns-only --network-stack "$mode"

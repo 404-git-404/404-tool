@@ -105,6 +105,8 @@ IPV6_WRITTEN_UNVERIFIED=false
 IPV6_FORCE_IPV4=false
 IPV6_PROBE_RESULT=''
 IPV6_OLD_ALL=''
+# true when the auto detection found no usable global IPv6 address or no default route.
+IPV6_CONFIG_MISSING=false
 SING_BOX_VERSION=''
 PUBKEY_ARGUMENT=''
 PUBKEY_FILE=''
@@ -610,6 +612,7 @@ cleanup() {
   local rc=$?
   set +e
   if [[ "${REINSTALL_ARMED:-false}" == true ]]; then reinstall_abort_cleanup; fi
+  if [[ "${REINSTALL_V6_TRIAL_ACTIVE:-false}" == true ]]; then reinstall_ipv6_trial_undo; fi
   policy_rc_d_restore
   restore_update_package_holds
   restore_ssh_package_holds
@@ -747,6 +750,7 @@ on_signal() {
   trap - ERR
   trap '' HUP INT TERM
   if [[ "${REINSTALL_ARMED:-false}" == true ]]; then reinstall_abort_cleanup || true; fi
+  if [[ "${REINSTALL_V6_TRIAL_ACTIVE:-false}" == true ]]; then reinstall_ipv6_trial_undo || true; fi
   policy_rc_d_restore || true
   restore_ipv6_probe_state || true
   rollback_ufw || true
@@ -766,6 +770,7 @@ die() {
     printf '[ERROR] 步骤“%s”：%s\n' "$CURRENT_STEP" "$*" >&2
   fi
   if [[ "${REINSTALL_ARMED:-false}" == true ]]; then reinstall_abort_cleanup || true; fi
+  if [[ "${REINSTALL_V6_TRIAL_ACTIVE:-false}" == true ]]; then reinstall_ipv6_trial_undo || true; fi
   exit 1
 }
 
@@ -1703,6 +1708,7 @@ ipv6_https_works() {
 detect_ipv6_stack() {
   local address=false route=false detail
   NETWORK_STACK=ipv4
+  IPV6_CONFIG_MISSING=false
   if detail=$(ipv6_global_present 2>&1); then
     address=true
     log 'IPv6 Global Address: PASS'
@@ -1718,6 +1724,7 @@ detect_ipv6_stack() {
   if [[ "$address" == true && "$route" == true ]]; then
     if ipv6_https_works; then NETWORK_STACK=dual; fi
   else
+    IPV6_CONFIG_MISSING=true
     log 'IPv6 HTTPS Cloudflare: FAIL (skipped: address or default route unavailable)'
     log 'IPv6 HTTPS Google: FAIL (skipped: address or default route unavailable)'
   fi
@@ -5093,6 +5100,9 @@ print_report() {
   ui_box_line "脚本版本      : $SCRIPT_VERSION"
   ui_box_line "系统          : ${PRETTY_NAME:-Debian}"
   ui_box_line "网络栈        : $NETWORK_STACK（策略 $NETWORK_REQUEST）"
+  if [[ "$NETWORK_REQUEST" == auto && "$NETWORK_STACK" == ipv4 && "$IPV6_CONFIG_MISSING" == true ]]; then
+    ui_box_line 'IPv6 提示     : 若面板分配了 IPv6 但系统没配置，可在 [9] 重装时手动填写'
+  fi
   if [[ "$NETWORK_REQUEST" == ipv4 ]]; then
     ui_box_line "内核 IPv6     : $IPV4_POLICY_STATUS"
   fi
@@ -5832,6 +5842,23 @@ REINSTALL_V6_ADDR=''
 REINSTALL_V6_GW=''
 REINSTALL_V6_EXTRA=''
 REINSTALL_V6_MAC=''
+# manual mode: whether the typed address and gateway passed the temporary test on this system.
+REINSTALL_V6_VERIFIED=false
+# auto/static: ok or fail from the read-only IPv6 HTTPS probe before the summary.
+REINSTALL_V6_NOW=''
+# pass or fail from VPS_INIT_REINSTALL_V6_PROBE (dry-run only): replaces every IPv6 probe.
+REINSTALL_V6_PROBE_OVERRIDE=''
+# Temporary test of a typed IPv6: true from before the first change until the undo is done, so
+# cleanup, die and on_signal undo it too. Only what this run added is removed.
+REINSTALL_V6_TRIAL_ACTIVE=false
+REINSTALL_V6_TRIAL_IFACE=''
+REINSTALL_V6_TRIAL_ADDR=''
+REINSTALL_V6_TRIAL_GW=''
+REINSTALL_V6_TRIAL_ADDED_ADDR=false
+REINSTALL_V6_TRIAL_ADDED_ROUTE=false
+REINSTALL_V6_TRIAL_REASON=''
+REINSTALL_V6_INPUT=''
+REINSTALL_V6_INPUT_ERR=''
 REINSTALL_KEYS_DISCARDED=0
 # Set by reinstall_check_keys when no usable key exists; the key is then pasted after all
 # read-only checks. REINSTALL_KEY_PASTED_INDEX is the REINSTALL_KEYS index of that key (-1: none).
@@ -5882,6 +5909,14 @@ reinstall_parse_test_mode() {
     [[ "${VPS_INIT_REINSTALL_TEST:-}" == dry-run ]] || die 'VPS_INIT_REINSTALL_KEYS_FILE 只能与 VPS_INIT_REINSTALL_TEST=dry-run 一起使用。'
     REINSTALL_KEYS_FILE_OVERRIDE=$VPS_INIT_REINSTALL_KEYS_FILE
     REINSTALL_AUTHORIZED_KEYS=$VPS_INIT_REINSTALL_KEYS_FILE
+  fi
+  REINSTALL_V6_PROBE_OVERRIDE=''
+  if [[ -n "${VPS_INIT_REINSTALL_V6_PROBE:-}" ]]; then
+    [[ "${VPS_INIT_REINSTALL_TEST:-}" == dry-run ]] || die 'VPS_INIT_REINSTALL_V6_PROBE 只能与 VPS_INIT_REINSTALL_TEST=dry-run 一起使用。'
+    case "$VPS_INIT_REINSTALL_V6_PROBE" in
+      pass|fail) REINSTALL_V6_PROBE_OVERRIDE=$VPS_INIT_REINSTALL_V6_PROBE ;;
+      *) die "VPS_INIT_REINSTALL_V6_PROBE 取值无效：${VPS_INIT_REINSTALL_V6_PROBE}（仅支持 pass、fail）。" ;;
+    esac
   fi
 }
 
@@ -6395,7 +6430,7 @@ reinstall_check_ipv6() {
   REINSTALL_V6_MODE='none' REINSTALL_V6_IFACE='' REINSTALL_V6_ADDR='' REINSTALL_V6_GW='' REINSTALL_V6_EXTRA=''
   mapfile -t v6_routes < <(reinstall_ip -6 route show default | sed '/^[[:space:]]*$/d' || true)
   if (( ${#v6_routes[@]} == 0 )); then
-    log '未检测到 IPv6 默认路由，重装后不配置 IPv6'
+    log '未检测到 IPv6 默认路由'
     return 0
   fi
   (( ${#v6_routes[@]} == 1 )) || reinstall_fail "存在多条 IPv6 默认路由（当前 ${#v6_routes[@]} 条）"
@@ -6491,6 +6526,276 @@ reinstall_preflight() {
   log '重装环境检查全部通过。'
 }
 
+# ---- IPv6：手动填写与连通探测 -------------------------------------------------
+
+# Print an IPv6 address (no prefix) as 8 groups of 4 lowercase hex digits joined by ':'. Only hex
+# digits and colons; at most one '::'; 1-4 digits per group; exactly 8 groups without '::' and at
+# most 7 written groups with it. No embedded IPv4 and no %zone.
+reinstall_ipv6_expand() {
+  local a=${1,,} head tail g out=''
+  local re='^([0-9a-f]{1,4}(:[0-9a-f]{1,4})*)?$'
+  local -a groups=() tail_groups=()
+  [[ "$a" =~ ^[0-9a-f:]+$ ]] || return 1
+  if [[ "$a" == *::* ]]; then
+    head=${a%%::*}
+    tail=${a#*::}
+    [[ "$tail" != *::* && "$head" =~ $re && "$tail" =~ $re ]] || return 1
+    IFS=: read -r -a groups <<<"$head"
+    IFS=: read -r -a tail_groups <<<"$tail"
+    (( ${#groups[@]} + ${#tail_groups[@]} <= 7 )) || return 1
+    while (( ${#groups[@]} + ${#tail_groups[@]} < 8 )); do groups+=(0); done
+    groups+=("${tail_groups[@]}")
+  else
+    [[ "$a" =~ $re ]] || return 1
+    IFS=: read -r -a groups <<<"$a"
+    (( ${#groups[@]} == 8 )) || return 1
+  fi
+  for g in "${groups[@]}"; do out+=$(printf '%04x:' "$((16#$g))"); done
+  printf '%s\n' "${out%:}"
+}
+
+# Check a typed "address/prefix" (already trimmed and lowercased). On rejection
+# REINSTALL_V6_INPUT_ERR holds the reason.
+reinstall_ipv6_check_addr() {
+  local input=$1 prefix expanded
+  REINSTALL_V6_INPUT_ERR=''
+  if ! expanded=$(reinstall_ipv6_expand "${input%%/*}"); then
+    REINSTALL_V6_INPUT_ERR='格式不对（只能含十六进制数字和冒号，例如 2001:db8:1::2/64）'
+    return 1
+  fi
+  if [[ "$input" != */* ]]; then
+    REINSTALL_V6_INPUT_ERR='缺少前缀长度，请写成 地址/64 这样的形式'
+    return 1
+  fi
+  prefix=${input#*/}
+  if [[ ! "$prefix" =~ ^[0-9]{1,3}$ ]] || (( 10#$prefix < 32 || 10#$prefix > 128 )); then
+    REINSTALL_V6_INPUT_ERR='前缀长度必须在 32～128 之间'
+    return 1
+  fi
+  # 2000::/3 global unicast.
+  if (( (16#${expanded%%:*} & 0xe000) != 0x2000 )); then
+    REINSTALL_V6_INPUT_ERR='不是公网 IPv6 地址（应以 2 或 3 开头）'
+    return 1
+  fi
+}
+
+# Check a typed gateway against the accepted "address/prefix". The gateway may lie outside the
+# address's prefix: the route is added onlink.
+reinstall_ipv6_check_gw() {
+  local input=$1 addr=$2 expanded first
+  REINSTALL_V6_INPUT_ERR=''
+  if [[ "$input" == */* ]]; then
+    REINSTALL_V6_INPUT_ERR='网关不要带 /前缀'
+    return 1
+  fi
+  if ! expanded=$(reinstall_ipv6_expand "$input"); then
+    REINSTALL_V6_INPUT_ERR='格式不对（只能含十六进制数字和冒号，例如 2001:db8:1::1 或 fe80::1）'
+    return 1
+  fi
+  first=$((16#${expanded%%:*}))
+  # 2000::/3 global unicast or fe80::/10 link-local.
+  if (( (first & 0xe000) != 0x2000 && (first & 0xffc0) != 0xfe80 )); then
+    REINSTALL_V6_INPUT_ERR='网关必须是公网 IPv6 地址，或 fe80:: 开头的链路本地地址'
+    return 1
+  fi
+  if [[ "$expanded" == "$(reinstall_ipv6_expand "${addr%%/*}" || true)" ]]; then
+    REINSTALL_V6_INPUT_ERR='网关不能与地址相同'
+    return 1
+  fi
+}
+
+# reinstall_ipv6_ask <prompt> addr|gw [address]: ask until the answer is accepted and store it in
+# REINSTALL_V6_INPUT; return 1 when the answer is n or N. The prefix is stored as a plain decimal
+# number, since ip would read a leading zero as octal.
+reinstall_ipv6_ask() {
+  local prompt=$1 kind=$2 addr=${3:-} answer
+  while true; do
+    answer=''
+    read_tty "$prompt" answer
+    answer=${answer#"${answer%%[![:space:]]*}"}
+    answer=${answer%"${answer##*[![:space:]]}"}
+    if [[ -z "$answer" ]]; then
+      printf '直接回车不算回答；不想配置请输入 n\n' >/dev/tty
+      continue
+    fi
+    if [[ "$answer" == [nN] ]]; then return 1; fi
+    answer=${answer,,}
+    if [[ "$kind" == addr ]] && reinstall_ipv6_check_addr "$answer"; then
+      REINSTALL_V6_INPUT="${answer%%/*}/$((10#${answer#*/}))"
+      return 0
+    fi
+    if [[ "$kind" == gw ]] && reinstall_ipv6_check_gw "$answer" "$addr"; then
+      REINSTALL_V6_INPUT=$answer
+      return 0
+    fi
+    warn "$REINSTALL_V6_INPUT_ERR"
+  done
+}
+
+# Print the `ip -6 -o addr show dev` line of iface that carries the address whose expanded form
+# is $2; fail when there is none.
+reinstall_ipv6_iface_line() {
+  local iface=$1 want=$2 line field
+  while IFS= read -r line; do
+    field=$(awk '{ for (i = 1; i < NF; i++) if ($i == "inet6") { print $(i + 1); exit } }' <<<"$line")
+    [[ -n "$field" ]] || continue
+    if [[ "$(reinstall_ipv6_expand "${field%%/*}" || true)" == "$want" ]]; then
+      printf '%s\n' "$line"
+      return 0
+    fi
+  done < <(reinstall_ip -6 -o addr show dev "$iface" 2>/dev/null || true)
+  return 1
+}
+
+# Undo the temporary test: remove only the route and the address this run added (route first),
+# then restore disable_ipv6. Safe to call again. A failed command is reported together with the
+# command to run by hand, and the flow goes on.
+reinstall_ipv6_trial_undo() {
+  local iface=$REINSTALL_V6_TRIAL_IFACE addr=$REINSTALL_V6_TRIAL_ADDR gw=$REINSTALL_V6_TRIAL_GW out key
+  [[ "${REINSTALL_V6_TRIAL_ACTIVE:-false}" == true ]] || return 0
+  if [[ "$REINSTALL_V6_TRIAL_ADDED_ROUTE" == true ]]; then
+    REINSTALL_V6_TRIAL_ADDED_ROUTE=false
+    if ! out=$(reinstall_ip -6 route del default via "$gw" dev "$iface" 2>&1); then
+      warn "撤销临时 IPv6 默认路由失败：${out}；请手动执行：ip -6 route del default via $gw dev $iface"
+    fi
+  fi
+  if [[ "$REINSTALL_V6_TRIAL_ADDED_ADDR" == true ]]; then
+    REINSTALL_V6_TRIAL_ADDED_ADDR=false
+    if ! out=$(reinstall_ip -6 addr del "$addr" dev "$iface" 2>&1); then
+      warn "撤销临时 IPv6 地址失败：${out}；请手动执行：ip -6 addr del $addr dev $iface"
+    fi
+  fi
+  if ! restore_ipv6_probe_state; then
+    for key in "${IPV6_PROBE_CHANGED[@]}"; do warn "请手动执行：sysctl -w $key=1"; done
+  fi
+  REINSTALL_V6_TRIAL_ACTIVE=false
+}
+
+reinstall_ipv6_trial_run() {
+  local addr=$1 gw=$2 iface=$3 want=$4 line out i
+  if [[ "$(sysctl -n "net/ipv6/conf/$iface/disable_ipv6" 2>/dev/null || true)" == 1 ]]; then
+    enable_ipv6_for_probe
+  fi
+  if ! reinstall_ipv6_iface_line "$iface" "$want" >/dev/null; then
+    # Marked before the command, so an interruption right after it still removes the address.
+    REINSTALL_V6_TRIAL_ADDED_ADDR=true
+    if ! out=$(reinstall_ip -6 addr add "$addr" dev "$iface" 2>&1); then
+      REINSTALL_V6_TRIAL_ADDED_ADDR=false
+      REINSTALL_V6_TRIAL_REASON="添加地址失败：$out"
+      return 1
+    fi
+    for (( i = 0; i < 10; i++ )); do
+      line=$(reinstall_ipv6_iface_line "$iface" "$want" || true)
+      if grep -qw dadfailed <<<"$line"; then
+        REINSTALL_V6_TRIAL_REASON='地址冲突（重复地址检测失败），可能填错了地址'
+        return 1
+      fi
+      grep -qw tentative <<<"$line" || break
+      sleep 0.5
+    done
+  fi
+  REINSTALL_V6_TRIAL_ADDED_ROUTE=true
+  if ! out=$(reinstall_ip -6 route add default via "$gw" dev "$iface" onlink 2>&1); then
+    REINSTALL_V6_TRIAL_ADDED_ROUTE=false
+    REINSTALL_V6_TRIAL_REASON="添加默认路由失败：$out"
+    return 1
+  fi
+  if ! ipv6_https_works; then
+    REINSTALL_V6_TRIAL_REASON='按这个地址和网关访问外网 IPv6 不通（可能填错、面板未启用 IPv6，或商家尚未开通）'
+    return 1
+  fi
+}
+
+# Try the typed address and gateway on the IPv4 NIC of this system, then undo every change.
+# Succeeds when IPv6 HTTPS works; otherwise REINSTALL_V6_TRIAL_REASON says why.
+reinstall_ipv6_trial() {
+  local addr=$1 gw=$2 iface=$REINSTALL_V4_IFACE want ok=false
+  REINSTALL_V6_TRIAL_REASON=''
+  log '正在当前系统上临时测试这个 IPv6（测完自动撤销）...'
+  if [[ -n "$REINSTALL_V6_PROBE_OVERRIDE" ]]; then
+    [[ "$REINSTALL_V6_PROBE_OVERRIDE" != pass ]] || return 0
+    REINSTALL_V6_TRIAL_REASON='测试开关指定为不通'
+    return 1
+  fi
+  if ! ipv6_kernel_present; then
+    REINSTALL_V6_TRIAL_REASON='当前系统内核未启用 IPv6，无法测试'
+    return 1
+  fi
+  want=$(reinstall_ipv6_expand "${addr%%/*}")
+  REINSTALL_V6_TRIAL_IFACE=$iface REINSTALL_V6_TRIAL_ADDR=$addr REINSTALL_V6_TRIAL_GW=$gw
+  REINSTALL_V6_TRIAL_ADDED_ADDR=false REINSTALL_V6_TRIAL_ADDED_ROUTE=false
+  REINSTALL_V6_TRIAL_ACTIVE=true
+  if reinstall_ipv6_trial_run "$addr" "$gw" "$iface" "$want"; then ok=true; fi
+  reinstall_ipv6_trial_undo
+  [[ "$ok" == true ]]
+}
+
+reinstall_ipv6_adopt() {
+  REINSTALL_V6_MODE='manual'
+  REINSTALL_V6_IFACE=$REINSTALL_V4_IFACE
+  REINSTALL_V6_MAC=$REINSTALL_V4_MAC
+  REINSTALL_V6_ADDR=$1
+  REINSTALL_V6_GW=$2
+  REINSTALL_V6_EXTRA=''
+  REINSTALL_V6_VERIFIED=$3
+}
+
+# No IPv6 default route: offer to type the address and gateway shown in the provider's panel.
+reinstall_ipv6_manual() {
+  local addr gw choice
+  printf '当前系统没有 IPv6 默认路由。\n'
+  printf '若商家面板分配了 IPv6（商家不自动下发时系统发现不了），可以现在手动填写；填写后会先在当前系统上临时测试。\n'
+  ask_yes_no '是否手动填写面板分配的 IPv6？' false || return 0
+  while true; do
+    reinstall_ipv6_ask 'IPv6 地址（带前缀，如 2001:db8:1::2/64）：' addr || return 0
+    addr=$REINSTALL_V6_INPUT
+    reinstall_ipv6_ask 'IPv6 网关（如 2001:db8:1::1 或 fe80::1）：' gw "$addr" || return 0
+    gw=$REINSTALL_V6_INPUT
+    if reinstall_ipv6_trial "$addr" "$gw"; then
+      reinstall_ipv6_adopt "$addr" "$gw" true
+      return 0
+    fi
+    warn "$REINSTALL_V6_TRIAL_REASON"
+    while true; do
+      printf '请选择：1) 重新填写  2) 不配置 IPv6，继续  3) 仍然写入新系统（未验证）\n'
+      choice=''
+      read_tty '请输入 1、2 或 3：' choice warn
+      choice=${choice#"${choice%%[![:space:]]*}"}
+      choice=${choice%"${choice##*[![:space:]]}"}
+      case "$choice" in
+        1) break ;;
+        2) return 0 ;;
+        3)
+          if ask_yes_no '确认写入未验证的 IPv6？（填错只会让 IPv6 不通，不影响 IPv4 和 SSH）' false; then
+            reinstall_ipv6_adopt "$addr" "$gw" false
+            return 0
+          fi
+          ;;
+      esac
+    done
+  done
+}
+
+# Existing IPv6 (auto/static): read-only HTTPS probe for the summary; nothing else changes.
+reinstall_ipv6_probe_now() {
+  if [[ -n "$REINSTALL_V6_PROBE_OVERRIDE" ]]; then
+    if [[ "$REINSTALL_V6_PROBE_OVERRIDE" == pass ]]; then REINSTALL_V6_NOW='ok'; else REINSTALL_V6_NOW='fail'; fi
+  elif ipv6_https_works; then
+    REINSTALL_V6_NOW='ok'
+  else
+    REINSTALL_V6_NOW='fail'
+  fi
+}
+
+# First step of run_reinstall: the lock is held and nothing is armed yet.
+reinstall_ipv6_step() {
+  CURRENT_STEP='重装 IPv6 设置'
+  case "$REINSTALL_V6_MODE" in
+    none) reinstall_ipv6_manual ;;
+    auto|static) reinstall_ipv6_probe_now ;;
+  esac
+}
+
 # ---- 摘要与确认 --------------------------------------------------------------
 
 reinstall_generate_password() {
@@ -6517,6 +6822,9 @@ reinstall_print_summary() {
   if [[ -n "$REINSTALL_KEYS_FILE_OVERRIDE" ]]; then
     ui_box_line_color "$C_YELLOW" "测试：公钥文件改读 $REINSTALL_KEYS_FILE_OVERRIDE"
   fi
+  if [[ -n "$REINSTALL_V6_PROBE_OVERRIDE" ]]; then
+    ui_box_line_color "$C_YELLOW" "测试：IPv6 探测结果由开关指定为 $REINSTALL_V6_PROBE_OVERRIDE"
+  fi
   if [[ "$REINSTALL_HOST_VALID" == true ]]; then
     ui_box_line "主机名：$REINSTALL_NEW_HOST"
   else
@@ -6529,7 +6837,18 @@ reinstall_print_summary() {
   case "$REINSTALL_V6_MODE" in
     none) ui_box_line 'IPv6：不配置（当前系统没有 IPv6 默认路由；若面板分配了 IPv6，重装后需手动添加）' ;;
     auto) ui_box_line "IPv6：自动（SLAAC/RA，当前 $REINSTALL_V6_ADDR）；MAC $REINSTALL_V6_MAC（当前网卡 $REINSTALL_V6_IFACE）" ;;
+    manual)
+      if [[ "$REINSTALL_V6_VERIFIED" == true ]]; then
+        ui_box_line "IPv6：手动填写 $REINSTALL_V6_ADDR，网关 $REINSTALL_V6_GW（已在当前系统测试连通）；与 IPv4 同网卡"
+      else
+        ui_box_line_color "$C_YELLOW" "IPv6：手动填写 $REINSTALL_V6_ADDR，网关 $REINSTALL_V6_GW（未验证：当前测试不通；只影响 IPv6，不影响 IPv4 和 SSH）"
+      fi
+      ;;
     *) ui_box_line "IPv6：静态 $REINSTALL_V6_ADDR，网关 $REINSTALL_V6_GW；MAC $REINSTALL_V6_MAC（当前网卡 $REINSTALL_V6_IFACE）" ;;
+  esac
+  case "$REINSTALL_V6_MODE:$REINSTALL_V6_NOW" in
+    auto:ok|static:ok) ui_box_line 'IPv6 当前连通：正常' ;;
+    auto:fail|static:fail) ui_box_line_color "$C_YELLOW" 'IPv6 当前连通：不通（重装后按原样配置，可能仍然不通；请检查面板是否已启用 IPv6）' ;;
   esac
   if [[ -n "$REINSTALL_V6_EXTRA" ]]; then ui_box_line "IPv6 附加地址：$REINSTALL_V6_EXTRA"; fi
   ui_box_line_color "${C_BOLD}${C_YELLOW}" '重装后 SSH 只允许公钥登录（密码登录已关闭）'
@@ -6867,7 +7186,12 @@ render_interfaces() {
     else
         printf 'iface %s inet dhcp\n' "$r_v4_if"
     fi
-    if [ "$IPV6_MODE" != "none" ]; then
+    if [ "$IPV6_MODE" = "manual" ]; then
+        printf '    up ip -6 addr add %s dev %s || true\n' "$IPV6_ADDR" "$r_v4_if"
+        printf '    up ip -6 route add default via %s dev %s onlink || true\n' "$IPV6_GW" "$r_v4_if"
+        printf '    down ip -6 route del default via %s dev %s || true\n' "$IPV6_GW" "$r_v4_if"
+        printf '    down ip -6 addr del %s dev %s || true\n' "$IPV6_ADDR" "$r_v4_if"
+    elif [ "$IPV6_MODE" != "none" ]; then
         if [ "$r_v6_if" != "$r_v4_if" ]; then
             printf '\nauto %s\n' "$r_v6_if"
         fi
@@ -7216,6 +7540,9 @@ reinstall_print_ready() {
   ui_box_line "root 密码：$REINSTALL_ROOT_PASS" "root 密码：${C_BOLD}${C_YELLOW}${REINSTALL_ROOT_PASS}${C_RESET}"
   ui_box_line 'root 密码只在 VNC 控制台有效；商家面板显示的旧密码会失效'
   ui_box_line "清除旧主机指纹：ssh-keygen -R $REINSTALL_V4_ADDR"
+  if [[ "$REINSTALL_V6_MODE" == manual ]]; then
+    ui_box_line 'IPv6 为手动填写；若重装后 IPv6 不通，检查 /etc/network/interfaces 里的两条 up ip -6 命令'
+  fi
   ui_box_line '下一步：用 README 的一键命令运行 [1] 快速初始化'
   ui_box_line '安装通常需要 2～10 分钟，期间 SSH 连不上属正常现象'
   ui_box_line '超过 30 分钟仍连不上，再用 VNC 查看'
@@ -7246,6 +7573,7 @@ reinstall_countdown_and_reboot() {
 }
 
 run_reinstall() {
+  reinstall_ipv6_step
   reinstall_confirm
   reinstall_install_gpgv
   REINSTALL_ARMED=true

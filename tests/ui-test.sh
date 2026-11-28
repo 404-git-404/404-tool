@@ -95,6 +95,53 @@ set -e
 if has_escape "$work/die.err"; then fail 'die emitted ANSI escapes on non-TTY stderr'; fi
 grep -Eq '^\[ERROR\] ' "$work/die.err" || fail 'die output did not start with [ERROR]'
 
+# [1] report: the IPv6 hint follows the network stack row only when auto detection found the
+# address or the default route missing; a working address and route without HTTPS do not count.
+report_ipv6_hint() {
+  local request=$1 address=$2 route=$3
+  (
+    export NO_COLOR=1 TERM=xterm-256color
+    # shellcheck disable=SC1091
+    source "$repo/debian-init.sh"
+    trap - EXIT ERR HUP INT TERM
+    ui_init
+    ssh_listener_addresses() { echo '0.0.0.0:53651'; }
+    fail2ban_package_installed() { return 0; }
+    ufw() { echo 'Status: active'; }
+    smartdns() { echo 'smartdns fixture'; }
+    sing-box() { echo 'sing-box fixture'; }
+    sysctl() { if [[ "$2" == kernel.printk ]]; then printf '4\t4\t1\t7\n'; else echo bbr; fi; }
+    security_updates_enabled() { return 0; }
+    verify_ipv4_policy() { IPV4_POLICY_STATUS='PASS（fixture）'; }
+    ipv6_global_present() { [[ "$address" == yes ]]; }
+    ipv6_route_present() { [[ "$route" == yes ]]; }
+    ipv6_https_works() { return 1; }
+    NETWORK_REQUEST=$request
+    if [[ "$request" == auto ]]; then
+      detect_ipv6_stack >/dev/null
+    else
+      NETWORK_STACK=ipv4 IPV6_CONFIG_MISSING=true
+    fi
+    BOOT_REPORT='' BACKUP_DIR=/fixture SMARTDNS_TRANSPORT=h2 SAFE_CLEANUP_RESULT=ok UI_WIDTH=100
+    print_report
+  ) >"$work/report-hint.out" 2>/dev/null
+}
+ipv6_hint='IPv6 提示     : 若面板分配了 IPv6 但系统没配置，可在 [9] 重装时手动填写'
+for hint_case in 'auto no yes show' 'auto yes no show' 'auto no no show' 'auto yes yes hide' 'ipv4 no no hide'; do
+  read -r hint_request hint_address hint_route hint_expect <<<"$hint_case"
+  report_ipv6_hint "$hint_request" "$hint_address" "$hint_route"
+  if [[ "$hint_expect" == show ]]; then
+    grep -A1 -F '网络栈        : ipv4（策略 auto）' "$work/report-hint.out" | tail -n 1 | grep -Fq "$ipv6_hint" ||
+      fail "IPv6 hint missing or misplaced for [$hint_case]"
+    hint_row=$(grep -F "$ipv6_hint" "$work/report-hint.out")
+    stack_row=$(grep -F '网络栈        :' "$work/report-hint.out")
+    [[ "$(LC_ALL=C.UTF-8 wc -L <<<"${hint_row%%:*}")" == "$(LC_ALL=C.UTF-8 wc -L <<<"${stack_row%%:*}")" ]] ||
+      fail 'IPv6 hint colon does not align with the network stack row'
+  elif grep -Fq 'IPv6 提示' "$work/report-hint.out"; then
+    fail "IPv6 hint shown for [$hint_case]"
+  fi
+done
+
 # 2. Chinese, English, and mixed lines inside a box all have identical display width (wc -L).
 (
   export NO_COLOR=1 TERM=xterm-256color

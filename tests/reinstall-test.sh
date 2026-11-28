@@ -717,6 +717,8 @@ FAKE_RELEASE="$fix/Release-trixie"
 FAKE_GPG_STATUS="$work/gpg-all-good"
 
 install_download_fakes() {
+  # run_reinstall starts with the IPv6 reachability probe; it is no download.
+  ipv6_https_works() { return 0; }
   curl() {
     local IFS=' ' url='' out=''
     printf '%s\n' "$*" >>"$fix/curl.log"
@@ -1586,5 +1588,490 @@ expect_die 'reboot failure clears the boot entry' 'reboot 执行失败，已清�
   fail 'reboot failure left boot files'
 [[ "$(cat "$work/reboot-fail/boot/grub/grubenv")" == 'saved_entry=0' ]] || fail 'reboot failure left next_entry'
 grep -Fq '10...' "$work/last.out" || fail 'countdown not shown before reboot'
+
+# ---- manual IPv6 for a provider that assigns IPv6 but does not announce it ------
+# Documentation prefix only (RFC 3849). The gateway lies outside the address's /64, as on real
+# providers; it is reached through an onlink route.
+v6_addr='2001:db8:1:c499::1/64'
+v6_gw='2001:db8:1::1'
+v6_fmt_addr='格式不对（只能含十六进制数字和冒号，例如 2001:db8:1::2/64）'
+v6_fmt_gw='格式不对（只能含十六进制数字和冒号，例如 2001:db8:1::1 或 fe80::1）'
+
+t_v6_expand() {
+  [[ "$(reinstall_ipv6_expand 2001:DB8:1::2)" == 2001:0db8:0001:0000:0000:0000:0000:0002 ]] || fail 'expand ::'
+  [[ "$(reinstall_ipv6_expand 1:2:3:4:5:6:7:8)" == 0001:0002:0003:0004:0005:0006:0007:0008 ]] || fail 'expand 8 groups'
+  [[ "$(reinstall_ipv6_expand ::)" == 0000:0000:0000:0000:0000:0000:0000:0000 ]] || fail 'expand ::'
+  [[ "$(reinstall_ipv6_expand fe80::1)" == fe80:0000:0000:0000:0000:0000:0000:0001 ]] || fail 'expand fe80::1'
+  local a
+  for a in '' : ::: 1::2::3 1:2:3:4:5:6:7:8:9 1:2:3:4:5:6:7 ::1:2:3:4:5:6:7:8 12345::1 :1:2:3:4:5:6:7 1:2:3:4:5:6:7: \
+    ::ffff:192.0.2.1 fe80::1%eth0 '2001:db8 ::1' 2001:db8::g; do
+    if reinstall_ipv6_expand "$a" >/dev/null; then fail "expand accepted [$a]"; fi
+  done
+}
+expect_ok 'IPv6 expansion' t_v6_expand
+
+t_v6_validate() {
+  local a msg
+  for a in 2001:db8:1::2/64 2001:0db8:0001:0000:0000:0000:0000:0002/64 2001:DB8:1::ABCD/64 2001:db8::1/32 2001:db8::1/128 3fff::1/48; do
+    reinstall_ipv6_check_addr "$a" || fail "address rejected: $a ($REINSTALL_V6_INPUT_ERR)"
+  done
+  while IFS='|' read -r a msg; do
+    if reinstall_ipv6_check_addr "$a"; then fail "address accepted: $a"; fi
+    [[ "$REINSTALL_V6_INPUT_ERR" == "$msg" ]] || fail "address [$a]: [$REINSTALL_V6_INPUT_ERR], expected [$msg]"
+  done <<EOF
+2001:db8::1::2/64|$v6_fmt_addr
+1:2:3:4:5:6:7:8:9/64|$v6_fmt_addr
+2001:db8:12345::1/64|$v6_fmt_addr
+::ffff:192.0.2.1/64|$v6_fmt_addr
+2001:db8::1%eth0/64|$v6_fmt_addr
+2001:db8 ::1/64|$v6_fmt_addr
+2001:db8::1|缺少前缀长度，请写成 地址/64 这样的形式
+2001:db8::1/31|前缀长度必须在 32～128 之间
+2001:db8::1/129|前缀长度必须在 32～128 之间
+2001:db8::1/|前缀长度必须在 32～128 之间
+2001:db8::1/1280|前缀长度必须在 32～128 之间
+fc00::1/64|不是公网 IPv6 地址（应以 2 或 3 开头）
+fe80::1/64|不是公网 IPv6 地址（应以 2 或 3 开头）
+EOF
+  for a in fe80::1 FE80::ABCD "$v6_gw" 2001:db8:ffff::1; do
+    reinstall_ipv6_check_gw "$a" "$v6_addr" || fail "gateway rejected: $a ($REINSTALL_V6_INPUT_ERR)"
+  done
+  while IFS='|' read -r a msg; do
+    if reinstall_ipv6_check_gw "$a" 2001:db8::1/64; then fail "gateway accepted: $a"; fi
+    [[ "$REINSTALL_V6_INPUT_ERR" == "$msg" ]] || fail "gateway [$a]: [$REINSTALL_V6_INPUT_ERR], expected [$msg]"
+  done <<EOF
+2001:db8::2/64|网关不要带 /前缀
+fe80::1%eth0|$v6_fmt_gw
+1::2::3|$v6_fmt_gw
+ff02::1|网关必须是公网 IPv6 地址，或 fe80:: 开头的链路本地地址
+fc00::1|网关必须是公网 IPv6 地址，或 fe80:: 开头的链路本地地址
+2001:0db8:0:0::1|网关不能与地址相同
+2001:db8::1|网关不能与地址相同
+EOF
+}
+expect_ok 'IPv6 address and gateway validation' t_v6_validate
+
+# The asked value is trimmed and lowercased; the prefix is stored as a decimal number.
+t_v6_ask_normalise() {
+  REPLIES=('  2001:DB8:1:C499::1/064  ' ' FE80::1 ')
+  paste_fakes
+  reinstall_ipv6_ask 'A: ' addr || fail 'address answer refused'
+  [[ "$REINSTALL_V6_INPUT" == 2001:db8:1:c499::1/64 ]] || fail "address stored as [$REINSTALL_V6_INPUT]"
+  reinstall_ipv6_ask 'G: ' gw "$REINSTALL_V6_INPUT" || fail 'gateway answer refused'
+  [[ "$REINSTALL_V6_INPUT" == fe80::1 ]] || fail "gateway stored as [$REINSTALL_V6_INPUT]"
+}
+expect_ok 'IPv6 answers are trimmed and lowercased' t_v6_ask_normalise
+
+# ---- the temporary test with recorded ip/sysctl stand-ins -------------------------
+# State lives in files: addrs ("cidr flags" per line), routes, disable (disable_ipv6 of eth0)
+# and log (every change and probe, in order).
+v6_trial_fakes() {
+  V6_STATE="$work/v6-trial-$1"
+  rm -rf -- "$V6_STATE"
+  mkdir -p "$V6_STATE"
+  : >"$V6_STATE/log"
+  : >"$V6_STATE/routes"
+  printf '%s\n' "${V6_EXISTING-2001:db8:9::9/64 }" >"$V6_STATE/addrs"
+  cp -- "$V6_STATE/addrs" "$V6_STATE/addrs.before"
+  printf '%s\n' "${V6_DISABLED:-0}" >"$V6_STATE/disable"
+  REINSTALL_V4_IFACE=eth0 REINSTALL_V4_MAC=02:00:00:00:00:01 REINSTALL_V6_PROBE_OVERRIDE=''
+  ipv6_kernel_present() { [[ -z "${V6_NO_KERNEL:-}" ]]; }
+  ipv6_probe_keys() { printf '%s\n' net/ipv6/conf/eth0/disable_ipv6; }
+  sleep() { printf 'sleep %s\n' "$1" >>"$V6_STATE/log"; }
+  ipv6_https_works() { printf 'probe\n' >>"$V6_STATE/log"; [[ "${V6_PROBE:-ok}" == ok ]]; }
+  sysctl() {
+    local IFS=' '
+    case "$*" in
+      '-n net/ipv6/conf/eth0/disable_ipv6') cat -- "$V6_STATE/disable" ;;
+      '-q -w net/ipv6/conf/eth0/disable_ipv6='[01])
+        printf 'sysctl -w %s\n' "$3" >>"$V6_STATE/log"
+        printf '%s\n' "${3##*=}" >"$V6_STATE/disable" ;;
+      *) printf 'unexpected sysctl %s\n' "$*" >>"$V6_STATE/log"; return 1 ;;
+    esac
+  }
+  reinstall_ip() {
+    local IFS=' ' cidr flags
+    case "$*" in
+      '-6 -o addr show dev eth0')
+        while IFS=' ' read -r cidr flags; do
+          [[ -n "$cidr" ]] || continue
+          printf '2: eth0    inet6 %s scope global %s\\       valid_lft forever preferred_lft forever\n' "$cidr" "$flags"
+        done <"$V6_STATE/addrs" ;;
+      '-6 route show default') cat -- "$V6_STATE/routes" ;;
+      '-6 addr add '*' dev eth0')
+        printf 'ip %s\n' "$*" >>"$V6_STATE/log"
+        printf '%s %s\n' "$4" "${V6_ADD_FLAGS:-}" >>"$V6_STATE/addrs" ;;
+      '-6 addr del '*' dev eth0')
+        printf 'ip %s\n' "$*" >>"$V6_STATE/log"
+        if [[ -n "${V6_FAIL_ADDR_DEL:-}" ]]; then echo 'RTNETLINK answers: Cannot assign requested address' >&2; return 2; fi
+        grep -q "^$4 " "$V6_STATE/addrs" || return 2
+        sed -i "\\|^$4 |d" "$V6_STATE/addrs" ;;
+      '-6 route add default via '*' dev eth0 onlink')
+        printf 'ip %s\n' "$*" >>"$V6_STATE/log"
+        if [[ -n "${V6_FAIL_ROUTE_ADD:-}" ]]; then echo 'Error: Nexthop has invalid gateway.' >&2; return 2; fi
+        printf 'default via %s dev eth0 metric 1024 onlink pref medium\n' "$6" >>"$V6_STATE/routes" ;;
+      '-6 route del default via '*' dev eth0')
+        printf 'ip %s\n' "$*" >>"$V6_STATE/log"
+        if [[ -n "${V6_FAIL_ROUTE_DEL:-}" ]]; then echo 'RTNETLINK answers: No such process' >&2; return 2; fi
+        sed -i "\\|^default via $6 dev eth0 |d" "$V6_STATE/routes" ;;
+      *) printf 'unexpected ip %s\n' "$*" >>"$V6_STATE/log"; return 1 ;;
+    esac
+  }
+}
+t_v6_trial() {
+  local rc=0
+  v6_trial_fakes "$1"
+  reinstall_ipv6_trial "$v6_addr" "$v6_gw" || rc=$?
+  printf 'RC=%s REASON=%s\n' "$rc" "$REINSTALL_V6_TRIAL_REASON"
+  [[ "$REINSTALL_V6_TRIAL_ACTIVE" == false && "$REINSTALL_V6_TRIAL_ADDED_ADDR" == false && "$REINSTALL_V6_TRIAL_ADDED_ROUTE" == false ]] ||
+    fail 'trial left its marker set'
+  # A second undo is a no-op.
+  cp -- "$V6_STATE/log" "$V6_STATE/log.after"
+  reinstall_ipv6_trial_undo
+  cmp -s "$V6_STATE/log" "$V6_STATE/log.after" || fail 'a repeated undo ran commands again'
+}
+# v6_trial_check <name> <expected log>: the system is back to its state before the test.
+v6_trial_check() {
+  local state="$work/v6-trial-$1"
+  [[ "$(cat "$state/log")" == "$2" ]] || fail "trial $1 call order:"$'\n'"$(cat "$state/log")"
+  [[ ! -s "$state/routes" ]] || fail "trial $1 left a default route: $(cat "$state/routes")"
+  cmp -s "$state/addrs" "$state/addrs.before" || fail "trial $1 changed the addresses: $(cat "$state/addrs")"
+}
+v6_add="ip -6 addr add $v6_addr dev eth0"
+v6_route_add="ip -6 route add default via $v6_gw dev eth0 onlink"
+v6_route_del="ip -6 route del default via $v6_gw dev eth0"
+v6_del="ip -6 addr del $v6_addr dev eth0"
+
+expect_ok 'trial: add, probe, undo in reverse order' t_v6_trial pass
+v6_trial_check pass "$v6_add"$'\n'"$v6_route_add"$'\n'probe$'\n'"$v6_route_del"$'\n'"$v6_del"
+grep -Fxq 'RC=0 REASON=' "$work/last.out" || fail 'passing trial result'
+grep -Fq '正在当前系统上临时测试这个 IPv6（测完自动撤销）...' "$work/last.out" || fail 'trial start message'
+
+V6_PROBE=fail expect_ok 'trial: probe fails' t_v6_trial probe-fail
+v6_trial_check probe-fail "$v6_add"$'\n'"$v6_route_add"$'\n'probe$'\n'"$v6_route_del"$'\n'"$v6_del"
+grep -Fxq 'RC=1 REASON=按这个地址和网关访问外网 IPv6 不通（可能填错、面板未启用 IPv6，或商家尚未开通）' "$work/last.out" || fail 'probe failure reason'
+
+V6_EXISTING=$'2001:0db8:0001:c499:0:0:0:1/64 \n2001:db8:9::9/64 ' expect_ok 'trial: address already present' t_v6_trial present
+v6_trial_check present "$v6_route_add"$'\n'probe$'\n'"$v6_route_del"
+
+V6_ADD_FLAGS='tentative dadfailed' expect_ok 'trial: duplicate address detection fails' t_v6_trial dad
+v6_trial_check dad "$v6_add"$'\n'"$v6_del"
+grep -Fxq 'RC=1 REASON=地址冲突（重复地址检测失败），可能填错了地址' "$work/last.out" || fail 'dadfailed reason'
+
+V6_ADD_FLAGS='tentative' expect_ok 'trial: waits at most 5 s for tentative' t_v6_trial tentative
+v6_trial_check tentative "$v6_add"$'\n'"$(printf 'sleep 0.5\n%.0s' {1..10})"$'\n'"$v6_route_add"$'\n'probe$'\n'"$v6_route_del"$'\n'"$v6_del"
+
+V6_FAIL_ROUTE_ADD=1 expect_ok 'trial: route add fails' t_v6_trial route-fail
+v6_trial_check route-fail "$v6_add"$'\n'"$v6_route_add"$'\n'"$v6_del"
+grep -Fxq 'RC=1 REASON=添加默认路由失败：Error: Nexthop has invalid gateway.' "$work/last.out" || fail 'route add failure reason'
+
+V6_DISABLED=1 expect_ok 'trial: disabled interface is enabled and restored' t_v6_trial disabled
+v6_trial_check disabled 'sysctl -w net/ipv6/conf/eth0/disable_ipv6=0'$'\n''sleep 3'$'\n'"$v6_add"$'\n'"$v6_route_add"$'\n'probe$'\n'"$v6_route_del"$'\n'"$v6_del"$'\n''sysctl -w net/ipv6/conf/eth0/disable_ipv6=1'
+[[ "$(cat "$work/v6-trial-disabled/disable")" == 1 ]] || fail 'disable_ipv6 not restored'
+
+V6_NO_KERNEL=1 expect_ok 'trial: kernel without IPv6' t_v6_trial no-kernel
+v6_trial_check no-kernel ''
+grep -Fxq 'RC=1 REASON=当前系统内核未启用 IPv6，无法测试' "$work/last.out" || fail 'kernel without IPv6 reason'
+
+t_v6_trial_undo_fails() {
+  t_v6_trial "$1"
+  echo 'FLOW CONTINUED'
+}
+V6_FAIL_ROUTE_DEL=1 V6_FAIL_ADDR_DEL=1 expect_ok 'trial: failed undo warns and continues' t_v6_trial_undo_fails undo-fail
+grep -Fq "[WARN] 撤销临时 IPv6 默认路由失败：RTNETLINK answers: No such process；请手动执行：ip -6 route del default via $v6_gw dev eth0" "$work/last.out" ||
+  fail 'route undo failure warning'
+grep -Fq "[WARN] 撤销临时 IPv6 地址失败：RTNETLINK answers: Cannot assign requested address；请手动执行：ip -6 addr del $v6_addr dev eth0" "$work/last.out" ||
+  fail 'address undo failure warning'
+grep -Fxq 'FLOW CONTINUED' "$work/last.out" || fail 'flow stopped after a failed undo'
+grep -Fxq 'RC=0 REASON=' "$work/last.out" || fail 'failed undo changed the trial result'
+[[ "$(cat "$work/v6-trial-undo-fail/log")" == "$v6_add"$'\n'"$v6_route_add"$'\n'probe$'\n'"$v6_route_del"$'\n'"$v6_del" ]] || fail 'failed undo call order'
+
+# Interrupted while the address and route are in place: the exit paths undo exactly that.
+t_v6_trial_term() {
+  v6_trial_fakes term
+  trap 'on_signal TERM' TERM
+  ipv6_https_works() { printf 'probe\n' >>"$V6_STATE/log"; kill -TERM "$BASHPID"; }
+  reinstall_ipv6_trial "$v6_addr" "$v6_gw"
+  fail 'trial continued after TERM'
+}
+expect_die 'trial: TERM during the probe' '收到 TERM' t_v6_trial_term
+v6_trial_check term "$v6_add"$'\n'"$v6_route_add"$'\n'probe$'\n'"$v6_route_del"$'\n'"$v6_del"
+grep -q '^2001:db8:9::9/64 ' "$work/v6-trial-term/addrs" || fail 'TERM removed an address the trial did not add'
+
+t_v6_trial_die() {
+  v6_trial_fakes die
+  ipv6_https_works() { printf 'probe\n' >>"$V6_STATE/log"; die 'simulated failure during the probe'; }
+  reinstall_ipv6_trial "$v6_addr" "$v6_gw"
+}
+expect_die 'trial: die during the probe' 'simulated failure during the probe' t_v6_trial_die
+v6_trial_check die "$v6_add"$'\n'"$v6_route_add"$'\n'probe$'\n'"$v6_route_del"$'\n'"$v6_del"
+
+t_v6_trial_exit() {
+  v6_trial_fakes exit
+  trap cleanup EXIT
+  ipv6_https_works() { printf 'probe\n' >>"$V6_STATE/log"; exit 3; }
+  reinstall_ipv6_trial "$v6_addr" "$v6_gw"
+}
+expect_die 'trial: plain exit during the probe' '' t_v6_trial_exit
+v6_trial_check exit "$v6_add"$'\n'"$v6_route_add"$'\n'probe$'\n'"$v6_route_del"$'\n'"$v6_del"
+
+# The switch replaces every real network operation of the trial.
+t_v6_trial_switch() {
+  v6_trial_fakes "switch-$1"
+  REINSTALL_V6_PROBE_OVERRIDE=$1
+  if reinstall_ipv6_trial "$v6_addr" "$v6_gw"; then echo RESULT=pass; else echo "RESULT=fail REASON=$REINSTALL_V6_TRIAL_REASON"; fi
+}
+expect_ok 'trial: switch pass' t_v6_trial_switch pass
+grep -Fxq 'RESULT=pass' "$work/last.out" || fail 'switch pass result'
+v6_trial_check switch-pass ''
+expect_ok 'trial: switch fail' t_v6_trial_switch fail
+grep -Fxq 'RESULT=fail REASON=测试开关指定为不通' "$work/last.out" || fail 'switch fail result'
+v6_trial_check switch-fail ''
+
+# ---- the test switch VPS_INIT_REINSTALL_V6_PROBE ------------------------------------
+t_v6_switch_mode() {
+  unset VPS_INIT_REINSTALL_KEYS_FILE
+  if [[ -n "$1" ]]; then VPS_INIT_REINSTALL_TEST=$1; else unset VPS_INIT_REINSTALL_TEST; fi
+  VPS_INIT_REINSTALL_V6_PROBE=$2
+  reinstall_parse_test_mode
+  printf 'OVERRIDE=%s\n' "$REINSTALL_V6_PROBE_OVERRIDE"
+}
+for mode in '' no-reboot selfcheck-fail; do
+  expect_die "V6 probe switch with test mode [$mode]" 'VPS_INIT_REINSTALL_V6_PROBE 只能与 VPS_INIT_REINSTALL_TEST=dry-run 一起使用。' t_v6_switch_mode "$mode" pass
+done
+expect_die 'V6 probe switch with an invalid value' 'VPS_INIT_REINSTALL_V6_PROBE 取值无效：maybe（仅支持 pass、fail）。' t_v6_switch_mode dry-run maybe
+for value in pass fail; do
+  expect_ok "V6 probe switch $value" t_v6_switch_mode dry-run "$value"
+  grep -Fxq "OVERRIDE=$value" "$work/last.out" || fail "V6 probe switch $value not taken"
+done
+t_v6_switch_unset() { unset VPS_INIT_REINSTALL_TEST VPS_INIT_REINSTALL_V6_PROBE; reinstall_parse_test_mode; printf 'OVERRIDE=[%s]\n' "$REINSTALL_V6_PROBE_OVERRIDE"; }
+expect_ok 'V6 probe switch unset' t_v6_switch_unset
+grep -Fxq 'OVERRIDE=[]' "$work/last.out" || fail 'V6 probe override set without the switch'
+if grep -Fq 'VPS_INIT_REINSTALL_V6_PROBE' "$repo/README.md"; then fail 'V6 probe switch documented in README'; fi
+if bash "$repo/debian-init.sh" --help | grep -Fq 'VPS_INIT_REINSTALL_V6_PROBE'; then fail 'V6 probe switch documented in --help'; fi
+
+# ---- existing IPv6: a read-only reachability line in the summary ----------------------
+t_v6_now() {
+  use_host
+  UI_WIDTH=200
+  REINSTALL_V6_MODE=$1
+  if [[ "$1" == auto ]]; then REINSTALL_V6_ADDR='2001:db8:1:0:5054:ff:fe12:3456/64'; fi
+  V6_NOW_CALLS=0
+  ipv6_https_works() { V6_NOW_CALLS=$((V6_NOW_CALLS + 1)); [[ "$V6_NOW_FIXTURE" == ok ]]; }
+  read_tty() { fail "auto/static asked: $1"; }
+  reinstall_ipv6_step
+  (( V6_NOW_CALLS == 1 )) || fail "probe ran $V6_NOW_CALLS times"
+  [[ "$REINSTALL_V6_NOW" == "$V6_NOW_FIXTURE" && "$REINSTALL_V6_MODE" == "$1" ]] || fail "now=$REINSTALL_V6_NOW mode=$REINSTALL_V6_MODE"
+  reinstall_print_summary
+}
+v6_now_ok='IPv6 当前连通：正常'
+v6_now_fail='IPv6 当前连通：不通（重装后按原样配置，可能仍然不通；请检查面板是否已启用 IPv6）'
+for mode in static auto; do
+  for V6_NOW_FIXTURE in ok fail; do
+    export V6_NOW_FIXTURE
+    expect_ok "existing IPv6 ($mode) reachability $V6_NOW_FIXTURE" t_v6_now "$mode"
+    if [[ "$V6_NOW_FIXTURE" == ok ]]; then expected=$v6_now_ok other=$v6_now_fail; else expected=$v6_now_fail other=$v6_now_ok; fi
+    grep -A1 -E 'IPv6：(静态|自动)' "$work/last.out" | tail -n 1 | grep -Fq -- "$expected" ||
+      fail "$mode $V6_NOW_FIXTURE: reachability line not right after the IPv6 line"
+    if grep -Fq -- "$other" "$work/last.out"; then fail "$mode $V6_NOW_FIXTURE: both reachability lines"; fi
+  done
+done
+unset V6_NOW_FIXTURE
+t_v6_summary_none() { use_host; UI_WIDTH=200; REINSTALL_V6_MODE=none; REINSTALL_V6_NOW=ok; reinstall_print_summary; }
+expect_ok 'none summary has no reachability line' t_v6_summary_none
+if grep -Fq 'IPv6 当前连通' "$work/last.out"; then fail 'reachability line shown without IPv6'; fi
+
+# ---- interactive flow in a real terminal ------------------------------------------------
+# The probe always sets the switch, so no real network operation runs. Input is typed ahead:
+# every read takes the next line.
+cat >"$work/pty-v6.sh" <<PROBE
+source "$repo/debian-init.sh"
+trap - EXIT ERR HUP INT TERM
+unset VPS_INIT_REINSTALL_KEYS_FILE
+VPS_INIT_REINSTALL_TEST=dry-run
+VPS_INIT_REINSTALL_V6_PROBE=\$(cat "$work/pty-v6.switch")
+reinstall_parse_test_mode
+UI_WIDTH=200
+REINSTALL_DISK=vda REINSTALL_DISK_SIZE=40G REINSTALL_NEW_HOST=vps-test REINSTALL_HOST_VALID=true
+REINSTALL_V4_MODE=static REINSTALL_V4_IFACE=eth0 REINSTALL_V4_ADDR=203.0.113.10 REINSTALL_V4_PREFIX=32
+REINSTALL_V4_GW=198.51.100.1 REINSTALL_V4_MAC=02:00:00:00:00:01 REINSTALL_ROOT_PASS=FixturePassword12345
+REINSTALL_V6_MODE=\$(cat "$work/pty-v6.mode")
+if [[ "\$REINSTALL_V6_MODE" == static ]]; then
+  REINSTALL_V6_IFACE=eth0 REINSTALL_V6_ADDR=2001:db8:1::a/64 REINSTALL_V6_GW=2001:db8:ff::1 REINSTALL_V6_MAC=02:00:00:00:00:01
+fi
+reinstall_ipv6_step
+printf 'RESULT mode=%s addr=%s gw=%s iface=%s mac=%s verified=%s extra=[%s]\n' "\$REINSTALL_V6_MODE" "\$REINSTALL_V6_ADDR" "\$REINSTALL_V6_GW" "\$REINSTALL_V6_IFACE" "\$REINSTALL_V6_MAC" "\$REINSTALL_V6_VERIFIED" "\$REINSTALL_V6_EXTRA"
+reinstall_print_summary
+PROBE
+# pty_v6 <name> <switch> <mode> <typed lines...>
+pty_v6() {
+  local name=$1
+  printf '%s\n' "$2" >"$work/pty-v6.switch"
+  printf '%s\n' "$3" >"$work/pty-v6.mode"
+  shift 3
+  pty_run "$work/pty-v6.sh" "$work/pty-v6-$name.out" "$@"
+  V6_OUT="$work/pty-v6-$name.out.txt"
+}
+v6_count() { grep -Fo -- "$1" "$V6_OUT" | wc -l | tr -d ' '; }
+v6_yes_no='是否手动填写面板分配的 IPv6？ [y/n] '
+v6_addr_prompt='IPv6 地址（带前缀，如 2001:db8:1::2/64）：'
+v6_gw_prompt='IPv6 网关（如 2001:db8:1::1 或 fe80::1）：'
+v6_menu='请选择：1) 重新填写  2) 不配置 IPv6，继续  3) 仍然写入新系统（未验证）'
+v6_menu_prompt='请输入 1、2 或 3：'
+v6_confirm='确认写入未验证的 IPv6？（填错只会让 IPv6 不通，不影响 IPv4 和 SSH） [y/n] '
+v6_none_line='IPv6：不配置（当前系统没有 IPv6 默认路由；若面板分配了 IPv6，重装后需手动添加）'
+v6_none_result='RESULT mode=none addr= gw= iface= mac= verified=false extra=[]'
+
+pty_v6 skip pass none 'n\n'
+grep -Fq '当前系统没有 IPv6 默认路由。' "$V6_OUT" || fail 'PTY v6: first intro line'
+grep -Fq '若商家面板分配了 IPv6（商家不自动下发时系统发现不了），可以现在手动填写；填写后会先在当前系统上临时测试。' "$V6_OUT" || fail 'PTY v6: second intro line'
+grep -Fq $'\033[1m\033[33m'"$v6_yes_no" "$work/pty-v6-skip.out" || fail 'PTY v6: question is not bold yellow [y/n]'
+grep -Fq "$v6_none_result" "$V6_OUT" || { cat "$V6_OUT" >&2; fail 'PTY v6: n did not keep none'; }
+grep -Fq "$v6_none_line" "$V6_OUT" || fail 'PTY v6: none summary line changed'
+[[ "$(v6_count "$v6_addr_prompt")" == 0 ]] || fail 'PTY v6: n still asked for the address'
+
+pty_v6 empty pass none '\n' 'n\n'
+[[ "$(v6_count "$v6_yes_no")" == 2 ]] || fail 'PTY v6: empty answer not asked again'
+grep -Fq '请输入 y 确认，或 n 跳过/取消（Ctrl+C 退出）' "$V6_OUT" || fail 'PTY v6: re-ask hint'
+grep -Fq "$v6_none_result" "$V6_OUT" || fail 'PTY v6: empty then n'
+
+pty_v6 addr-n pass none 'y\n' '\n' 'n\n'
+grep -Fq '直接回车不算回答；不想配置请输入 n' "$V6_OUT" || fail 'PTY v6: empty address hint'
+[[ "$(v6_count "$v6_addr_prompt")" == 2 && "$(v6_count "$v6_gw_prompt")" == 0 ]] || fail 'PTY v6: address prompts after empty and n'
+grep -Fq "$v6_none_result" "$V6_OUT" || fail 'PTY v6: n at the address did not keep none'
+
+pty_v6 gw-n pass none 'y\n' "$v6_addr\\n" '\n' 'N\n'
+[[ "$(v6_count "$v6_gw_prompt")" == 2 ]] || fail 'PTY v6: empty gateway not asked again'
+grep -Fq "$v6_none_result" "$V6_OUT" || fail 'PTY v6: N at the gateway did not keep none'
+
+pty_v6 pass pass none 'y\n' 'fc00::1/64\n' ' 2001:DB8:1:C499::1/64 \n' 'ff02::1\n' '2001:DB8:1::1\n'
+grep -Fq '[WARN] 不是公网 IPv6 地址（应以 2 或 3 开头）' "$V6_OUT" || fail 'PTY v6: invalid address reason'
+grep -Fq '[WARN] 网关必须是公网 IPv6 地址，或 fe80:: 开头的链路本地地址' "$V6_OUT" || fail 'PTY v6: invalid gateway reason'
+grep -Fq '正在当前系统上临时测试这个 IPv6（测完自动撤销）...' "$V6_OUT" || fail 'PTY v6: trial message'
+grep -Fq "RESULT mode=manual addr=$v6_addr gw=$v6_gw iface=eth0 mac=02:00:00:00:00:01 verified=true extra=[]" "$V6_OUT" ||
+  { cat "$V6_OUT" >&2; fail 'PTY v6: verified manual result'; }
+grep -Fq "IPv6：手动填写 $v6_addr，网关 $v6_gw（已在当前系统测试连通）；与 IPv4 同网卡" "$V6_OUT" || fail 'PTY v6: verified summary line'
+grep -Fq '测试：IPv6 探测结果由开关指定为 pass' "$V6_OUT" || fail 'PTY v6: switch summary line'
+grep -F '测试：IPv6 探测结果由开关指定为 pass' "$work/pty-v6-pass.out" | grep -Fq $'\033[33m' || fail 'PTY v6: switch line not yellow'
+[[ "$(v6_count "$v6_menu")" == 0 ]] || fail 'PTY v6: menu shown after a passing test'
+if grep -Fq '当前连通' "$V6_OUT"; then fail 'PTY v6: reachability line for manual'; fi
+
+pty_v6 menu-1-2 fail none 'y\n' "$v6_addr\\n" "$v6_gw\\n" '1\n' '2001:db8:1:c499::2/64\n' 'fe80::1\n' '2\n'
+[[ "$(v6_count '[WARN] 测试开关指定为不通')" == 2 ]] || fail 'PTY v6: failure reason not shown for each test'
+[[ "$(v6_count "$v6_menu")" == 2 && "$(v6_count "$v6_addr_prompt")" == 2 && "$(v6_count "$v6_gw_prompt")" == 2 ]] ||
+  fail 'PTY v6: choice 1 did not ask address and gateway again'
+grep -Fq $'\033[1m\033[33m'"$v6_menu_prompt" "$work/pty-v6-menu-1-2.out" || fail 'PTY v6: menu prompt not styled as a warning'
+grep -Fq "$v6_none_result" "$V6_OUT" || fail 'PTY v6: choice 2 did not keep none'
+grep -Fq "$v6_none_line" "$V6_OUT" || fail 'PTY v6: choice 2 summary'
+grep -Fq '测试：IPv6 探测结果由开关指定为 fail' "$V6_OUT" || fail 'PTY v6: fail switch summary line'
+
+pty_v6 menu-3 fail none 'y\n' "$v6_addr\\n" "$v6_gw\\n" '3\n' 'n\n' 'x\n' '\n' ' 3 \n' 'y\n'
+[[ "$(v6_count "$v6_menu")" == 4 && "$(v6_count "$v6_menu_prompt")" == 4 ]] || fail 'PTY v6: n, unknown and empty did not return to the menu'
+[[ "$(v6_count "$v6_confirm")" == 2 ]] || fail 'PTY v6: unverified confirmation count'
+grep -Fq "RESULT mode=manual addr=$v6_addr gw=$v6_gw iface=eth0 mac=02:00:00:00:00:01 verified=false extra=[]" "$V6_OUT" ||
+  { cat "$V6_OUT" >&2; fail 'PTY v6: unverified manual result'; }
+v6_unverified="IPv6：手动填写 $v6_addr，网关 $v6_gw（未验证：当前测试不通；只影响 IPv6，不影响 IPv4 和 SSH）"
+grep -Fq "$v6_unverified" "$V6_OUT" || fail 'PTY v6: unverified summary line'
+grep -F "$v6_unverified" "$work/pty-v6-menu-3.out" | grep -Fq $'\033[33m' || fail 'PTY v6: unverified line not yellow'
+
+pty_v6 static-fail fail static
+grep -Fq "$v6_now_fail" "$V6_OUT" || { cat "$V6_OUT" >&2; fail 'PTY v6: static reachability failure line'; }
+grep -F "$v6_now_fail" "$work/pty-v6-static-fail.out" | grep -Fq $'\033[33m' || fail 'PTY v6: reachability failure not yellow'
+if grep -Fq '当前系统没有 IPv6 默认路由。' "$V6_OUT"; then fail 'PTY v6: static asked for a manual IPv6'; fi
+
+# ---- writing the new system ---------------------------------------------------------------
+t_render_manual() {
+  write_env "$work/manual-$1.env" "IPV4_MODE=$1" IPV4_ADDR=203.0.113.10 IPV4_PREFIX=32 IPV4_GW=198.51.100.1 \
+    IPV6_MODE=manual "IPV6_ADDR=$v6_addr" "IPV6_GW=$v6_gw" IPV6_EXTRA_ADDRS=
+  reinstall_render_interfaces_preview "$work/manual-$1.env" eth0 eth0 >"$work/manual-$1.out"
+}
+for v4_mode in static dhcp; do
+  expect_ok "interfaces: manual IPv6 with $v4_mode IPv4" t_render_manual "$v4_mode"
+  {
+    printf 'source /etc/network/interfaces.d/*\n\nauto lo\niface lo inet loopback\n\nauto eth0\n'
+    if [[ "$v4_mode" == static ]]; then
+      printf 'iface eth0 inet static\n    address 203.0.113.10/32\n    gateway 198.51.100.1\n'
+    else
+      printf 'iface eth0 inet dhcp\n'
+    fi
+    printf '    up ip -6 addr add %s dev eth0 || true\n' "$v6_addr"
+    printf '    up ip -6 route add default via %s dev eth0 onlink || true\n' "$v6_gw"
+    printf '    down ip -6 route del default via %s dev eth0 || true\n' "$v6_gw"
+    printf '    down ip -6 addr del %s dev eth0 || true\n' "$v6_addr"
+  } >"$work/manual-$v4_mode.exp"
+  diff -u "$work/manual-$v4_mode.exp" "$work/manual-$v4_mode.out" || fail "manual IPv6 interfaces with $v4_mode IPv4"
+done
+
+# Without IPv6 the output stays exactly as before (static and auto are locked above).
+t_render_none() {
+  write_env "$work/none-$1.env" "IPV4_MODE=$1" IPV4_ADDR=192.0.2.10 IPV4_PREFIX=24 IPV4_GW=192.0.2.1 \
+    IPV6_MODE=none IPV6_ADDR= IPV6_GW= IPV6_EXTRA_ADDRS=
+  reinstall_render_interfaces_preview "$work/none-$1.env" eth0 eth0 >"$work/none-$1.out"
+}
+expect_ok 'interfaces: static IPv4 without IPv6' t_render_none static
+cat >"$work/none-static.exp" <<'EOF'
+source /etc/network/interfaces.d/*
+
+auto lo
+iface lo inet loopback
+
+auto eth0
+iface eth0 inet static
+    address 192.0.2.10/24
+    gateway 192.0.2.1
+EOF
+diff -u "$work/none-static.exp" "$work/none-static.out" || fail 'static IPv4 without IPv6 interfaces'
+expect_ok 'interfaces: dhcp IPv4 without IPv6' t_render_none dhcp
+printf 'source /etc/network/interfaces.d/*\n\nauto lo\niface lo inet loopback\n\nauto eth0\niface eth0 inet dhcp\n' >"$work/none-dhcp.exp"
+diff -u "$work/none-dhcp.exp" "$work/none-dhcp.out" || fail 'dhcp IPv4 without IPv6 interfaces'
+
+# Whole dry run with a typed IPv6: the first step comes before the confirmation, net.env keeps
+# its variables and the preview shows the four up/down lines on the IPv4 NIC.
+t_dry_run_manual() {
+  use_paths "$work/dry-manual"
+  use_host
+  install_download_fakes
+  REINSTALL_V6_MODE=none REINSTALL_V6_IFACE='' REINSTALL_V6_ADDR='' REINSTALL_V6_GW='' REINSTALL_V6_MAC=''
+  REINSTALL_TEST_MODE='dry-run' REINSTALL_V6_PROBE_OVERRIDE='pass'
+  REPLIES=(y "$v6_addr" "$v6_gw")
+  paste_fakes
+  reinstall_confirm() { [[ "$REINSTALL_V6_MODE" == manual ]] || fail 'confirmation before the IPv6 step'; echo CONFIRMED; }
+  run_reinstall
+  (( REPLY_I == 3 )) || fail "only $REPLY_I replies used"
+}
+expect_ok 'dry-run with a manual IPv6' t_dry_run_manual
+for line in "IPV6_MODE='manual'" "IPV6_ADDR='$v6_addr'" "IPV6_GW='$v6_gw'" "IPV6_EXTRA_ADDRS=''" "IPV6_MAC='02:00:00:00:00:01'" \
+  "    up ip -6 addr add $v6_addr dev eth0 || true" "    up ip -6 route add default via $v6_gw dev eth0 onlink || true" \
+  "    down ip -6 route del default via $v6_gw dev eth0 || true" "    down ip -6 addr del $v6_addr dev eth0 || true"; do
+  grep -Fxq -- "$line" "$work/last.out" || fail "manual dry-run lacks [$line]"
+done
+if grep -Fq 'inet6' "$work/last.out"; then fail 'manual dry-run preview has an inet6 stanza'; fi
+[[ "$(sed -n '/==== 404\/net.env ====/,/==== 网卡配置预览/p' "$work/last.out" | grep -c '=')" == 17 ]] || fail 'net.env gained or lost variables'
+awk '/当前系统没有 IPv6 默认路由。/ {s=NR} /^CONFIRMED$/ {c=NR} END {exit !(s && c && s < c)}' "$work/last.out" || fail 'IPv6 step not before the confirmation'
+(source "$work/installer"; trap - EXIT ERR HUP INT TERM; declare -f run_reinstall) |
+  awk '/reinstall_ipv6_step/ {s=NR} /reinstall_confirm/ {c=NR} /REINSTALL_ARMED=true/ {a=NR} END {exit !(s && c && a && s < c && c < a)}' ||
+  fail 'run_reinstall does not start with the IPv6 step'
+
+# early.sh and late.sh need no change for manual: the IPv6 MAC is the IPv4 MAC.
+grep -Fq 'if [ "$IPV6_MODE" != "none" ]; then' "$gen/early.sh" || fail 'early.sh IPv6 MAC check changed'
+grep -Fq "printf 'nameserver 2606:4700:4700::1111\\n'" "$gen/late.sh" || fail 'late.sh IPv6 resolver changed'
+
+t_ready_manual() {
+  use_host
+  UI_WIDTH=200
+  REINSTALL_V6_MODE=$1
+  reinstall_print_ready
+}
+v6_ready='IPv6 为手动填写；若重装后 IPv6 不通，检查 /etc/network/interfaces 里的两条 up ip -6 命令'
+expect_ok 'ready box with a manual IPv6' t_ready_manual manual
+grep -A1 -F 'ssh-keygen -R 203.0.113.10' "$work/last.out" | tail -n 1 | grep -Fq "$v6_ready" || fail 'manual IPv6 ready line missing or misplaced'
+for mode in none static auto; do
+  expect_ok "ready box with IPv6 $mode" t_ready_manual "$mode"
+  if grep -Fq "$v6_ready" "$work/last.out"; then fail "manual IPv6 ready line shown for $mode"; fi
+done
+
+t_v6_check_log() { FAKE_V6_ROUTE=''; reinstall_check_ipv6; }
+expect_ok 'no IPv6 default route log' t_v6_check_log
+grep -Fxq '[INFO] 未检测到 IPv6 默认路由' "$work/last.out" || fail 'no-default-route log text'
 
 printf 'reinstall tests passed\n'
