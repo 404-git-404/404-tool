@@ -5788,6 +5788,9 @@ run_system_cleanup() {
 readonly REINSTALL_SUITE='trixie'
 readonly REINSTALL_ARCH='amd64'
 readonly REINSTALL_MIRROR='https://deb.debian.org/debian'
+# The installer (preseed mirror/http/hostname) fetches over plain HTTP, IPv4 only (early.sh net
+# disables IPv6 before netcfg); reinstall_check_installer_mirror probes the same host beforehand.
+readonly REINSTALL_INSTALLER_MIRROR_HOST='deb.debian.org'
 readonly REINSTALL_GRUB_ENTRY_ID='reinstall-debian13'
 readonly REINSTALL_MARK_BEGIN='### BEGIN 404-reinstall ###'
 readonly REINSTALL_MARK_END='### END 404-reinstall ###'
@@ -6435,6 +6438,46 @@ reinstall_check_ipv6() {
   fi
 }
 
+# 12a. 安装器下载源：安装器只用 IPv4（early.sh net 关闭了 IPv6）、按 preseed 走 HTTP 下载组件，
+# 先用同样的方式从本机试一次，不通就在改动磁盘和启动项之前中止。只读检查，dry-run 也执行。
+# 不跟随重定向；只测 HTTP 80 与本机的域名解析，不测安装器使用的 1.1.1.1 / 8.8.8.8 解析。
+reinstall_check_installer_mirror() {
+  local url="http://$REINSTALL_INSTALLER_MIRROR_HOST/debian/dists/$REINSTALL_SUITE/Release"
+  local attempt combined result err rc code size took reason=''
+  for attempt in 1 2; do
+    if (( attempt > 1 )); then sleep 3; fi
+    # curl's stderr goes to fd 3 while it runs; the exit code and the -w line are printed only after
+    # curl has exited, so they are always the last line of the capture. --disable must come first.
+    combined=$( {
+      result=$(curl --disable -4 --noproxy '*' --proto '=http' -sS -o /dev/null --connect-timeout 10 --max-time 30 \
+        -w '%{http_code} %{size_download} %{time_total}' "$url" 2>&3) && rc=0 || rc=$?
+      printf '\n%s %s' "$rc" "$result"
+    } 3>&1 )
+    err=${combined%$'\n'*}
+    err=${err//$'\r'/}
+    err=${err//$'\n'/ }
+    err=${err%"${err##*[![:space:]]}"}
+    err=${err#"${err%%[![:space:]]*}"}
+    code='' size='' took=''
+    IFS=' ' read -r rc code size took <<<"${combined##*$'\n'}" || true
+    if [[ "$rc" == 0 && "$code" == 200 && "$size" =~ ^[0-9]+$ ]] && (( 10#$size > 0 )); then
+      if [[ "$took" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        printf -v took '%.1f' "$took"
+      else
+        took='未知'
+      fi
+      log "安装器下载源连通正常（IPv4，http://$REINSTALL_INSTALLER_MIRROR_HOST，用时 ${took} 秒）"
+      return 0
+    fi
+    if [[ "$rc" != 0 ]]; then
+      reason=${err:-curl 退出码 $rc}
+    else
+      reason="HTTP ${code:-无}，大小 ${size:-0} 字节"
+    fi
+  done
+  reinstall_fail "安装器只能用 IPv4 从 http://$REINSTALL_INSTALLER_MIRROR_HOST 下载，当前用 IPv4 访问失败（$reason）。为避免安装中途卡住，已中止，磁盘未改动"
+}
+
 # 13. 网卡 MAC 与短主机名
 reinstall_check_identity() {
   local path="$REINSTALL_SYS_ROOT/class/net/$REINSTALL_V4_IFACE/address"
@@ -6486,6 +6529,7 @@ reinstall_preflight() {
   reinstall_check_keys
   reinstall_check_ipv4
   reinstall_check_ipv6
+  reinstall_check_installer_mirror
   reinstall_check_identity
   if [[ "$REINSTALL_KEYS_NEED_PASTE" == true ]]; then reinstall_collect_pasted_key; fi
   log '重装环境检查全部通过。'
@@ -6756,7 +6800,7 @@ d-i hw-detect/load_firmware boolean true
 
 # Mirror & APT setup
 d-i mirror/country string manual
-d-i mirror/http/hostname string deb.debian.org
+d-i mirror/http/hostname string $REINSTALL_INSTALLER_MIRROR_HOST
 d-i mirror/http/directory string /debian
 d-i mirror/http/proxy string
 d-i mirror/suite string $REINSTALL_SUITE
@@ -6924,9 +6968,37 @@ abort_and_reboot() {
     exit 1
 }
 
+# The installer only configures IPv4; a router advertisement would otherwise still give the kernel
+# an IPv6 address and default route, and component downloads would try that (possibly dead) path
+# first. Write 1 to disable_ipv6 under default, all and every NIC in $1. Never fails.
+disable_installer_ipv6() {
+    d6_root=$1
+    if [ ! -d "$d6_root" ]; then
+        log_msg "early net: IPv6 not available in installer kernel, nothing to disable"
+        return 0
+    fi
+    for d6_name in default all; do
+        if ! (printf '1\n' > "$d6_root/$d6_name/disable_ipv6") 2>/dev/null; then
+            log_msg "early net: failed to write $d6_root/$d6_name/disable_ipv6"
+        fi
+    done
+    for d6_dir in "$d6_root"/*; do
+        [ -d "$d6_dir" ] || continue
+        d6_name=${d6_dir##*/}
+        case "$d6_name" in
+            default|all) continue ;;
+        esac
+        if ! (printf '1\n' > "$d6_dir/disable_ipv6") 2>/dev/null; then
+            log_msg "early net: failed to write $d6_dir/disable_ipv6"
+        fi
+    done
+    return 0
+}
+
 mode=${1:-}
 case "$mode" in
     net)
+        disable_installer_ipv6 /proc/sys/net/ipv6/conf
         v4_if=""
         i=0
         while [ "$i" -lt 15 ]; do
@@ -6936,6 +7008,15 @@ case "$mode" in
             i=$((i + 1))
             sleep 1
         done
+        # Again for NICs that only appeared while waiting for the MAC.
+        disable_installer_ipv6 /proc/sys/net/ipv6/conf
+        v6_left=unknown
+        if command -v ip >/dev/null 2>&1; then
+            if v6_out=$(ip -6 addr show scope global 2>/dev/null); then
+                v6_left=$(printf '%s\n' "$v6_out" | grep -c '^[[:space:]]*inet6[[:space:]]' || true)
+            fi
+        fi
+        log_msg "early net: IPv6 disabled for installer; global IPv6 addresses left: ${v6_left:-unknown}"
         if [ -n "$v4_if" ]; then
             log_msg "early net: matched IPv4 MAC $IPV4_MAC -> $v4_if"
             debconf-set netcfg/choose_interface "$v4_if"
