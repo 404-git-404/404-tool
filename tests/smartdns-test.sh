@@ -119,6 +119,9 @@ for selection in default standard custom cli preserve; do
     ss() {
       if [[ "$*" == *':1234' ]]; then echo 'LISTEN 0 128 0.0.0.0:1234 0.0.0.0:* users:(("other",pid=1,fd=2))'; fi
     }
+    # shellcheck disable=SC2317 # ShellCheck 0.10.0 flags callbacks from sourced code.
+    # shellcheck disable=SC2329 # Used by the sourced network menu.
+    ipv6_configured_but_unreachable() { return 1; }  # Hermetic: never probe the host's IPv6.
     read_tty() {
       local response=''
       prompt=$((prompt+1))
@@ -193,6 +196,8 @@ check_preserved_ssh_network_mode() (
   qemu_guest_agent_status() { echo not-installed; }
   # Simulate menu choice 4 and explicitly select the requested network mode.
   command() { if [[ "$*" == '-v ss' ]]; then return 0; fi; builtin command "$@"; }
+  # shellcheck disable=SC2317 # ShellCheck 0.10.0 flags callbacks from sourced code.
+  ipv6_configured_but_unreachable() { return 1; }  # Hermetic: never probe the host's IPv6.
   read_tty() {
     case "$1" in
       *'请选择 SSH 端口'*) printf -v "$2" 4 ;;

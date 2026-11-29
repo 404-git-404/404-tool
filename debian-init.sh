@@ -1231,7 +1231,7 @@ collect_network_choice() {
           printf '\n'
           ui_box_top '网络模式'
           if [[ "$IPV6_PREPROBE_UNREACHABLE" == true ]]; then
-            ui_box_line_color "$C_YELLOW" '检测到 IPv6 有地址和默认路由，但访问不通（常见于商家下发 RA 但未开通）'
+            ui_box_line_color "$C_YELLOW" '检测到 IPv6 有地址和路由，但访问不通（常见于商家下发 RA 但未开通）'
             ui_box_line_color "$C_YELLOW" '选 Auto 会保留这条 IPv6，系统仍可能优先走它而卡顿'
             ui_menu_item 1 'Auto'
             ui_menu_item 2 'IPv4-only（推荐）'
@@ -2066,17 +2066,17 @@ apply_ipv6_boot_policy() {
 finalize_ipv6_stack() {
   [[ "$NETWORK_REQUEST" == auto ]] || return 0
   IPV6_PROBE_RESULT=$NETWORK_STACK
-  if [[ "$IPV6_RESTORED" == true && "$NETWORK_STACK" == ipv4 ]]; then
+  if [[ "$IPV6_UNREACHABLE" == true && "$IPV6_FORCE_IPV4" != true ]]; then
+    warn 'IPv6 有地址和默认路由但访问不通（常见于商家下发 RA 但未开通）；Auto 不会关闭 IPv6，系统仍可能优先走这条 IPv6 而卡顿。建议重新运行并选择 IPv4-only，或加参数 --network-stack ipv4。'
+  elif [[ "$IPV6_RESTORED" == true && "$NETWORK_STACK" == ipv4 ]]; then
     warn 'IPv6 已恢复但当前探测未通过：本次按 ipv4 处理；IPv6 地址可能要等网络服务重新初始化或重启后才出现。'
-  elif [[ "$IPV6_WRITTEN_UNVERIFIED" == true && "$NETWORK_STACK" == ipv4 ]]; then
+  fi
+  if [[ "$IPV6_WRITTEN_UNVERIFIED" == true && "$NETWORK_STACK" == ipv4 ]]; then
     warn 'IPv6 覆盖文件已写入但未验证，且当前探测未通过：本次按 ipv4 处理；重启后请核对 IPv6 状态。'
   fi
   if [[ "$IPV6_FORCE_IPV4" == true && "$NETWORK_STACK" == dual ]]; then
     NETWORK_STACK=ipv4
     warn '重启后 IPv6 仍会被关闭，网络栈按 ipv4 处理。'
-  fi
-  if [[ "$IPV6_UNREACHABLE" == true && "$NETWORK_STACK" == ipv4 ]]; then
-    warn 'IPv6 有地址和默认路由但访问不通（常见于商家下发 RA 但未开通）；Auto 不会关闭 IPv6，系统仍可能优先走这条 IPv6 而卡顿。建议重新运行并选择 IPv4-only，或加参数 --network-stack ipv4。'
   fi
 }
 
@@ -5127,7 +5127,7 @@ print_report() {
   ui_box_line "脚本版本      : $SCRIPT_VERSION"
   ui_box_line "系统          : ${PRETTY_NAME:-Debian}"
   ui_box_line "网络栈        : $NETWORK_STACK（策略 $NETWORK_REQUEST）"
-  if [[ "$NETWORK_REQUEST" == auto && "$IPV6_UNREACHABLE" == true && "$NETWORK_STACK" == ipv4 ]]; then
+  if [[ "$NETWORK_REQUEST" == auto && "$IPV6_UNREACHABLE" == true && "$NETWORK_STACK" == ipv4 && "$IPV6_FORCE_IPV4" != true ]]; then
     ui_box_kv 'IPv6 提示     : ' '有地址和路由但不通，建议改用 IPv4-only' true
   fi
   if [[ "$NETWORK_REQUEST" == ipv4 ]]; then
