@@ -23,6 +23,8 @@ quick_fixture() {
   preflight() { :; }
   ensure_system_dns() { :; }
   acquire_lock() { :; }
+  # shellcheck disable=SC2317 # ShellCheck 0.10.0 flags callbacks from sourced code.
+  ipv6_configured_but_unreachable() { return 1; }  # Hermetic: never probe the host's IPv6.
   read_tty() {
     case "$1" in
       *'请选择 SSH 端口'*) printf -v "$2" '%s' "$menu_ssh" ;;

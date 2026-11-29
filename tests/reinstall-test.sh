@@ -1333,6 +1333,7 @@ awk '/check identity/ {i=NR} /本机 root 没有可用的 SSH 公钥/ {p=NR} /�
 mirror_fakes() {
   : >"$work/mirror-curl.log"
   : >"$work/mirror-sleep.log"
+  : >"$work/mirror-direct.log"
   curl() {
     local n rc err wline
     printf '[%s]' "$@" >>"$work/mirror-curl.log"
@@ -1345,9 +1346,14 @@ mirror_fakes() {
     return "$rc"
   }
   sleep() { printf '%s\n' "$*" >>"$work/mirror-sleep.log"; }
+  ipv4_direct_reachable() {
+    echo direct >>"$work/mirror-direct.log"
+    [[ "${MIRROR_DIRECT:-ok}" == ok ]]
+  }
 }
 t_mirror() {
   MIRROR_REPLIES=("$@")
+  REINSTALL_TEST_MODE=${MIRROR_TEST_MODE:-}
   mirror_fakes
   reinstall_check_installer_mirror
 }
@@ -1359,7 +1365,8 @@ mirror_fail_prefix='无法重装：安装器只能用 IPv4 从 http://deb.debian
 mirror_fail_suffix='）。为避免安装中途卡住，已中止，磁盘未改动'
 
 expect_ok 'installer mirror: first try passes' t_mirror '0||200 1234 0.052'
-grep -Fq '安装器下载源连通正常（IPv4，http://deb.debian.org，用时 0.1 秒）' "$work/last.out" || fail 'mirror pass log'
+[[ $(<"$work/last.out") == '[INFO] 安装器下载源连通正常（IPv4，http://deb.debian.org，用时 0.1 秒）' ]] || fail 'mirror pass log'
+[[ ! -s "$work/mirror-direct.log" ]] || fail 'mirror success ran the direct probe'
 [[ "$(mirror_calls)" == 1 && "$(mirror_sleeps)" == 0 ]] || fail 'mirror pass: retried or slept'
 [[ "$(cat "$work/mirror-curl.log")" == "[--disable][-4][--noproxy][*][--proto][=http][-sS][-o][/dev/null][--connect-timeout][10][--max-time][30][-w][%{http_code} %{size_download} %{time_total}][$mirror_url]" ]] ||
   fail "mirror curl arguments: $(cat "$work/mirror-curl.log")"
@@ -1371,11 +1378,30 @@ grep -Fq '安装器下载源连通正常（IPv4，http://deb.debian.org，用时
 if grep -Fq 'Failed to connect' "$work/last.out"; then fail 'mirror retry printed the first error'; fi
 [[ "$(sort -u "$work/mirror-curl.log" | grep -c '')" == 1 ]] || fail 'mirror retry used different arguments'
 
-expect_die 'installer mirror: both tries fail (last curl error shown)' \
-  "${mirror_fail_prefix}curl: (6) Could not resolve host: deb.debian.org${mirror_fail_suffix}" \
+expect_die 'installer mirror: last attempt fails to resolve, direct IPv4 works' \
+  '无法重装：本机 DNS 无法解析 deb.debian.org（curl: (6) Could not resolve host: deb.debian.org），IPv4 直连正常。安装器自己使用 1.1.1.1 / 8.8.8.8，但本机无法验证下载源，已中止，磁盘未改动' \
   t_mirror '28|curl: (28) Connection timed out after 10001 milliseconds|000 0 10.0' '6|curl: (6) Could not resolve host: deb.debian.org|000 0 0.01'
 [[ "$(mirror_calls)" == 2 && "$(mirror_sleeps)" == 1 ]] || fail 'mirror failure: call or sleep count'
+[[ $(<"$work/mirror-direct.log") == direct ]] || fail 'DNS failure did not run exactly one direct probe'
 if grep -Fq 'Connection timed out' "$work/last.out"; then fail 'mirror failure shows the first error instead of the last'; fi
+mapfile -t mirror_output <"$work/last.out"
+[[ "${mirror_output[0]}" == '[WARN] 可先执行下面这一行临时改用 1.1.1.1，再重新运行（重装会覆盖整个系统，改这个文件不影响结果）：' &&
+   "${mirror_output[1]}" == "echo 'nameserver 1.1.1.1' > /etc/resolv.conf" && "${mirror_output[2]}" == '[ERROR] '* ]] ||
+  fail 'DNS failure must show the warning, standalone command and error in order'
+
+MIRROR_DIRECT=fail MIRROR_TEST_MODE=dry-run expect_die 'installer mirror: resolver times out and direct IPv4 fails in dry run' \
+  '无法重装：本机 IPv4 网络不可用：访问 http://deb.debian.org 失败（curl: (28) Resolving timed out after 10001 milliseconds），不经过 DNS 直连 1.1.1.1 / 8.8.8.8 的 443 端口也不通。已中止，磁盘未改动' \
+  t_mirror '6|curl: (6) Could not resolve host: deb.debian.org|000 0 0.01' '28|curl: (28) Resolving timed out after 10001 milliseconds|000 0 10.0'
+[[ $(<"$work/mirror-direct.log") == direct ]] || fail 'resolver timeout did not run exactly one direct probe'
+if grep -Fq 'nameserver' "$work/last.out"; then fail 'IPv4 failure suggested a DNS change'; fi
+
+expect_die 'installer mirror: last attempt fails to connect' "${mirror_fail_prefix}curl: (7) refused${mirror_fail_suffix}" \
+  t_mirror '6|curl: (6) Could not resolve host: deb.debian.org|000 0 0.01' '7|curl: (7) refused|000 0 0.0'
+[[ $(<"$work/last.out") == '[ERROR] 步骤“启动”：'"${mirror_fail_prefix}curl: (7) refused${mirror_fail_suffix}" ]] || fail 'connection failure text changed'
+[[ ! -s "$work/mirror-direct.log" ]] || fail 'connection failure ran the direct probe'
+expect_die 'installer mirror: connection timeout is not a resolver timeout' "${mirror_fail_prefix}curl: (28) Connection timed out${mirror_fail_suffix}" \
+  t_mirror '28|curl: (28) Connection timed out|000 0 10.0' '28|curl: (28) Connection timed out|000 0 10.0'
+[[ ! -s "$work/mirror-direct.log" ]] || fail 'connection timeout ran the direct probe'
 expect_die 'installer mirror: curl error without a message' "${mirror_fail_prefix}curl 退出码 7${mirror_fail_suffix}" t_mirror '7||000 0 0.0' '7||000 0 0.0'
 expect_die 'installer mirror: HTTP 301 is a failure' "${mirror_fail_prefix}HTTP 301，大小 162 字节${mirror_fail_suffix}" t_mirror '0||301 162 0.02' '0||301 162 0.02'
 expect_die 'installer mirror: HTTP 404 is a failure' "${mirror_fail_prefix}HTTP 404，大小 300 字节${mirror_fail_suffix}" t_mirror '0||404 300 0.02' '0||404 300 0.02'

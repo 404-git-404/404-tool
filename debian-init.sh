@@ -104,6 +104,8 @@ IPV6_RESTORED=false
 IPV6_WRITTEN_UNVERIFIED=false
 IPV6_FORCE_IPV4=false
 IPV6_PROBE_RESULT=''
+IPV6_PREPROBE_UNREACHABLE=false
+IPV6_UNREACHABLE=false
 IPV6_OLD_ALL=''
 SING_BOX_VERSION=''
 PUBKEY_ARGUMENT=''
@@ -1207,23 +1209,43 @@ collect_quick_choices() {
 }
 
 collect_network_choice() {
-  local choice=''
+  local choice='' default_choice=1 network_prompt='请选择网络模式 [1-3]: '
   if [[ "$NETWORK_REQUEST_SET" == false ]]; then
+    IPV6_PREPROBE_UNREACHABLE=false
+    if [[ "$CONTAINER_KIND" == none ]] && tty_available && ! ssh_session_uses_ipv6; then
+      if command -v curl >/dev/null 2>&1; then
+        printf '%s\n' '正在检测 IPv6 连通性…' >/dev/tty
+        if ipv6_configured_but_unreachable; then
+          IPV6_PREPROBE_UNREACHABLE=true
+          default_choice=2
+          network_prompt='请选择网络模式 [1-3，回车=2]: '
+        fi
+      else
+        log 'IPv6 连通性预检：跳过（没有 curl）'
+      fi
+    fi
     while true; do
       if ui_tty_writable; then
         ui_use_target tty
         {
           printf '\n'
           ui_box_top '网络模式'
-          ui_menu_item 1 'Auto（默认）'
-          ui_menu_item 2 'IPv4-only'
+          if [[ "$IPV6_PREPROBE_UNREACHABLE" == true ]]; then
+            ui_box_line_color "$C_YELLOW" '检测到 IPv6 有地址和路由，但访问不通（常见于商家下发 RA 但未开通）'
+            ui_box_line_color "$C_YELLOW" '选 Auto 会保留这条 IPv6，系统仍可能优先走它而卡顿'
+            ui_menu_item 1 'Auto'
+            ui_menu_item 2 'IPv4-only（推荐）'
+          else
+            ui_menu_item 1 'Auto（默认）'
+            ui_menu_item 2 'IPv4-only'
+          fi
           ui_menu_item 3 'Dual-Stack'
           ui_box_bottom
         } >/dev/tty
         ui_use_target out
       fi
-      read_tty '请选择网络模式 [1-3]: ' choice
-      case "${choice:-1}" in
+      read_tty "$network_prompt" choice
+      case "${choice:-$default_choice}" in
         1) NETWORK_REQUEST=auto; break ;;
         2) NETWORK_REQUEST=ipv4; break ;;
         3) NETWORK_REQUEST=dual; break ;;
@@ -1700,8 +1722,13 @@ ipv6_https_works() {
   [[ "$reachable" == true ]]
 }
 
+ipv6_configured_but_unreachable() {
+  ipv6_global_present && ipv6_route_present && ! ipv6_https_works
+}
+
 detect_ipv6_stack() {
   local address=false route=false detail
+  IPV6_UNREACHABLE=false
   NETWORK_STACK=ipv4
   if detail=$(ipv6_global_present 2>&1); then
     address=true
@@ -1716,7 +1743,11 @@ detect_ipv6_stack() {
     log "IPv6 Default Route: FAIL (${detail:-no usable default route})"
   fi
   if [[ "$address" == true && "$route" == true ]]; then
-    if ipv6_https_works; then NETWORK_STACK=dual; fi
+    if ipv6_https_works; then
+      NETWORK_STACK=dual
+    else
+      IPV6_UNREACHABLE=true
+    fi
   else
     log 'IPv6 HTTPS Cloudflare: FAIL (skipped: address or default route unavailable)'
     log 'IPv6 HTTPS Google: FAIL (skipped: address or default route unavailable)'
@@ -2035,9 +2066,12 @@ apply_ipv6_boot_policy() {
 finalize_ipv6_stack() {
   [[ "$NETWORK_REQUEST" == auto ]] || return 0
   IPV6_PROBE_RESULT=$NETWORK_STACK
-  if [[ "$IPV6_RESTORED" == true && "$NETWORK_STACK" == ipv4 ]]; then
+  if [[ "$IPV6_UNREACHABLE" == true && "$IPV6_FORCE_IPV4" != true ]]; then
+    warn 'IPv6 有地址和默认路由但访问不通（常见于商家下发 RA 但未开通）；Auto 不会关闭 IPv6，系统仍可能优先走这条 IPv6 而卡顿。建议重新运行并选择 IPv4-only，或加参数 --network-stack ipv4。'
+  elif [[ "$IPV6_RESTORED" == true && "$NETWORK_STACK" == ipv4 ]]; then
     warn 'IPv6 已恢复但当前探测未通过：本次按 ipv4 处理；IPv6 地址可能要等网络服务重新初始化或重启后才出现。'
-  elif [[ "$IPV6_WRITTEN_UNVERIFIED" == true && "$NETWORK_STACK" == ipv4 ]]; then
+  fi
+  if [[ "$IPV6_WRITTEN_UNVERIFIED" == true && "$NETWORK_STACK" == ipv4 ]]; then
     warn 'IPv6 覆盖文件已写入但未验证，且当前探测未通过：本次按 ipv4 处理；重启后请核对 IPv6 状态。'
   fi
   if [[ "$IPV6_FORCE_IPV4" == true && "$NETWORK_STACK" == dual ]]; then
@@ -5093,6 +5127,9 @@ print_report() {
   ui_box_line "脚本版本      : $SCRIPT_VERSION"
   ui_box_line "系统          : ${PRETTY_NAME:-Debian}"
   ui_box_line "网络栈        : $NETWORK_STACK（策略 $NETWORK_REQUEST）"
+  if [[ "$NETWORK_REQUEST" == auto && "$IPV6_UNREACHABLE" == true && "$NETWORK_STACK" == ipv4 && "$IPV6_FORCE_IPV4" != true ]]; then
+    ui_box_kv 'IPv6 提示     : ' '有地址和路由但不通，建议改用 IPv4-only' true
+  fi
   if [[ "$NETWORK_REQUEST" == ipv4 ]]; then
     ui_box_line "内核 IPv6     : $IPV4_POLICY_STATUS"
   fi
@@ -6441,6 +6478,7 @@ reinstall_check_ipv6() {
 # 12a. 安装器下载源：安装器只用 IPv4（early.sh net 关闭了 IPv6）、按 preseed 走 HTTP 下载组件，
 # 先用同样的方式从本机试一次，不通就在改动磁盘和启动项之前中止。只读检查，dry-run 也执行。
 # 不跟随重定向；只测 HTTP 80 与本机的域名解析，不测安装器使用的 1.1.1.1 / 8.8.8.8 解析。
+# 解析失败时，用 IPv4 直连区分本机网络不通和本机 DNS 不通。
 reinstall_check_installer_mirror() {
   local url="http://$REINSTALL_INSTALLER_MIRROR_HOST/debian/dists/$REINSTALL_SUITE/Release"
   local attempt combined result err rc code size took reason=''
@@ -6475,6 +6513,14 @@ reinstall_check_installer_mirror() {
       reason="HTTP ${code:-无}，大小 ${size:-0} 字节"
     fi
   done
+  if [[ "$rc" == 6 || ( "$rc" == 28 && "$err" == *'Resolving timed out'* ) ]]; then
+    if ! ipv4_direct_reachable; then
+      reinstall_fail "本机 IPv4 网络不可用：访问 http://$REINSTALL_INSTALLER_MIRROR_HOST 失败（$reason），不经过 DNS 直连 1.1.1.1 / 8.8.8.8 的 443 端口也不通。已中止，磁盘未改动"
+    fi
+    # The continuation is printed without a warning prefix so the line can be copied as-is.
+    warn $'可先执行下面这一行临时改用 1.1.1.1，再重新运行（重装会覆盖整个系统，改这个文件不影响结果）：\necho \'nameserver 1.1.1.1\' > /etc/resolv.conf'
+    reinstall_fail "本机 DNS 无法解析 $REINSTALL_INSTALLER_MIRROR_HOST（$reason），IPv4 直连正常。安装器自己使用 1.1.1.1 / 8.8.8.8，但本机无法验证下载源，已中止，磁盘未改动"
+  fi
   reinstall_fail "安装器只能用 IPv4 从 http://$REINSTALL_INSTALLER_MIRROR_HOST 下载，当前用 IPv4 访问失败（$reason）。为避免安装中途卡住，已中止，磁盘未改动"
 }
 

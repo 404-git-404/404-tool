@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2329,SC2034 # Mocks/state used through the sourced initializer.
+# shellcheck disable=SC2317,SC2329,SC2034 # Mocks/state used through the sourced initializer.
 set -Eeuo pipefail
 # shellcheck source=tests/process-helper.sh
 source "$(dirname -- "${BASH_SOURCE[0]}")/process-helper.sh"
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 work=$(mktemp -d)
-# Redirect menu presentation only; test doubles supply all terminal replies.
+# Append terminal output so a plain file captures each write like a terminal.
+# Test doubles supply all terminal replies.
 # Policy files the flow may read or write stay inside the work directory.
-sed -e "s|/dev/tty|$work/tty|g" \
+sed -e 's| >/dev/tty| >>/dev/tty|g' \
+  -e "s|/dev/tty|$work/tty|g" \
   -e "s|^readonly NETWORK_SYSCTL=.*|readonly NETWORK_SYSCTL='$work/network.conf'|" \
   -e "s|^readonly PRINTK_SYSCTL=.*|readonly PRINTK_SYSCTL='$work/sysctl.d/99-vps-init-printk.conf'|" \
   -e "s|^readonly LEGACY_IPV6_SYSCTL=.*|readonly LEGACY_IPV6_SYSCTL='$work/legacy.conf'|" \
@@ -99,6 +101,7 @@ for scenario in port22 default custom-port preserve reuse missing-keygen existin
       fi
     }
     ipv6_boot_disable_lines() { echo '/usr/lib/sysctl.d/50-fixture.conf: net.ipv6.conf.all.disable_ipv6 = 1'; }
+    ipv6_global_present() { return 1; }
     rm -f -- "$NETWORK_SYSCTL"
     ipv6_probe_keys() { :; }
     sysctl() { :; }
@@ -286,6 +289,141 @@ for scenario in ipv6-restore ipv6-keep; do
     fail "$scenario prompt order"
 done
 grep -Fxq minimal-keygen "$work/missing-keygen.trace"
+
+# The menu probe reads live state once, without enabling IPv6 even temporarily.
+for scenario in unreachable reachable no-address no-route no-curl ipv6-ssh container no-tty explicit retry; do
+  (
+    unset SSH_CONNECTION
+    CONTAINER_KIND=none
+    ui_set_palette C_TTY true
+    UI_WIDTH=72
+    : >"$work/tty"
+    : >"$work/network-prompts"
+    : >"$work/network-probes"
+    command() {
+      if [[ "$1" == -v && "$2" == curl ]]; then [[ "$scenario" != no-curl ]]; else builtin command "$@"; fi
+    }
+    tty_available() { [[ "$scenario" != no-tty ]]; }
+    ipv6_global_present() { echo address >>"$work/network-probes"; [[ "$scenario" != no-address ]]; }
+    ipv6_route_present() { echo route >>"$work/network-probes"; [[ "$scenario" != no-route ]]; }
+    ipv6_https_works() { echo https >>"$work/network-probes"; [[ "$scenario" == reachable ]]; }
+    enable_ipv6_for_probe() { fail 'menu tried to enable IPv6'; }
+    sysctl() { fail "menu touched sysctl: $*"; }
+    asks=0
+    read_tty() {
+      printf '%s\n' "$1" >>"$work/network-prompts"
+      asks=$((asks + 1))
+      if [[ "$scenario" == retry && "$asks" == 1 ]]; then
+        printf -v "$2" '%s' invalid
+      else
+        printf -v "$2" '%s' ''
+      fi
+    }
+    case "$scenario" in
+      ipv6-ssh) SSH_CONNECTION='2001:db8::1 12345 2001:db8::2 22' ;;
+      container) CONTAINER_KIND=lxc ;;
+      explicit) parse_args --network-stack dual ;;
+    esac
+    collect_network_choice
+
+    case "$scenario" in
+      unreachable|reachable|retry) expected_probes=$'address\nroute\nhttps' ;;
+      no-address) expected_probes=address ;;
+      no-route) expected_probes=$'address\nroute' ;;
+      *) expected_probes='' ;;
+    esac
+    [[ $(<"$work/network-probes") == "$expected_probes" ]] || fail "$scenario: unexpected IPv6 probe calls"
+    if [[ "$scenario" == explicit ]]; then
+      [[ "$NETWORK_REQUEST" == dual && ! -s "$work/tty" && "$asks" == 0 ]] || fail 'CLI choice showed a menu'
+    elif [[ "$scenario" == unreachable || "$scenario" == retry ]]; then
+      [[ "$IPV6_PREPROBE_UNREACHABLE" == true && "$NETWORK_REQUEST" == ipv4 ]] || fail "$scenario: Enter did not select IPv4-only"
+      [[ $(grep -Fxc '正在检测 IPv6 连通性…' "$work/tty") == 1 ]] || fail "$scenario: missing or repeated probe notice"
+      [[ "$scenario:$asks" == unreachable:1 || "$scenario:$asks" == retry:2 ]] || fail "$scenario: menu prompt count"
+      [[ $(grep -Fxc '请选择网络模式 [1-3，回车=2]: ' "$work/network-prompts") == "$asks" ]] || fail "$scenario: IPv4-only prompt"
+      for line in \
+        '检测到 IPv6 有地址和路由，但访问不通（常见于商家下发 RA 但未开通）' \
+        '选 Auto 会保留这条 IPv6，系统仍可能优先走它而卡顿'; do
+        [[ $(grep -F "${C_TTY_YELLOW}${line}${C_TTY_RESET}" "$work/tty" |
+          grep -Fc " ${C_TTY_CYAN}${UI_V}${C_TTY_RESET}") == "$asks" ]] || fail "$scenario: expected an unwrapped yellow box row for $line"
+      done
+      [[ $(grep -Fc 'IPv4-only（推荐）' "$work/tty") == "$asks" ]] || fail "$scenario: IPv4-only recommendation"
+      if grep -Fq 'Auto（默认）' "$work/tty"; then fail "$scenario: Auto marked as default"; fi
+    else
+      [[ "$IPV6_PREPROBE_UNREACHABLE" == false && "$NETWORK_REQUEST" == auto ]] || fail "$scenario: Enter did not select Auto"
+      grep -Fxq '请选择网络模式 [1-3]: ' "$work/network-prompts" || fail "$scenario: original prompt changed"
+      ui_use_target tty
+      {
+        if [[ -n "$expected_probes" ]]; then printf '%s\n' '正在检测 IPv6 连通性…'; fi
+        printf '\n'
+        ui_box_top '网络模式'
+        ui_menu_item 1 'Auto（默认）'
+        ui_menu_item 2 'IPv4-only'
+        ui_menu_item 3 'Dual-Stack'
+        ui_box_bottom
+      } >"$work/expected-network-menu"
+      cmp "$work/tty" "$work/expected-network-menu" || fail "$scenario: original menu changed"
+    fi
+  ) >"$work/network-$scenario.output" 2>&1 || { cat "$work/network-$scenario.output"; fail "$scenario: network menu"; }
+  if [[ "$scenario" == no-curl ]]; then
+    grep -Fxq '[INFO] IPv6 连通性预检：跳过（没有 curl）' "$work/network-$scenario.output" || fail 'no log for missing curl'
+  elif grep -Fq 'IPv6 连通性预检：跳过' "$work/network-$scenario.output"; then
+    fail "$scenario: unexpected skip log"
+  fi
+done
+
+# Execution uses a fresh result. Check how the warning and report combine with the boot policy.
+(
+  unset SSH_CONNECTION
+  ipv6_global_present() { :; }
+  ipv6_route_present() { [[ "$scenario" != restored-no-route ]]; }
+  ipv6_https_probe() { [[ "$https_result" == reachable && "$1" == Google ]]; }
+  ssh_listener_addresses() { echo '0.0.0.0:22'; }
+  verify_ipv4_policy() { :; }
+  ufw() { echo 'Status: active'; }
+  smartdns() { echo 'smartdns fixture'; }
+  sing-box() { echo 'sing-box fixture'; }
+  sysctl() { if [[ "$2" == kernel.printk ]]; then echo '4 4 1 7'; else echo fixture; fi; }
+  security_updates_enabled() { return 0; }
+  UI_WIDTH=72
+  unreachable_warning='[WARN] IPv6 有地址和默认路由但访问不通（常见于商家下发 RA 但未开通）；Auto 不会关闭 IPv6，系统仍可能优先走这条 IPv6 而卡顿。建议重新运行并选择 IPv4-only，或加参数 --network-stack ipv4。'
+  restored_warning='[WARN] IPv6 已恢复但当前探测未通过：本次按 ipv4 处理；IPv6 地址可能要等网络服务重新初始化或重启后才出现。'
+  unverified_warning='[WARN] IPv6 覆盖文件已写入但未验证，且当前探测未通过：本次按 ipv4 处理；重启后请核对 IPv6 状态。'
+  for scenario in unreachable reachable ipv4 dual restored-unreachable unverified-unreachable forced-unreachable restored-no-route; do
+    NETWORK_REQUEST=auto
+    IPV6_RESTORED=false IPV6_WRITTEN_UNVERIFIED=false IPV6_FORCE_IPV4=false
+    https_result=$scenario
+    case "$scenario" in
+      reachable) IPV6_PREPROBE_UNREACHABLE=true ;;
+      ipv4|dual) NETWORK_REQUEST=$scenario; IPV6_UNREACHABLE=true ;;
+      restored-unreachable|restored-no-route) IPV6_RESTORED=true ;;
+      unverified-unreachable) IPV6_WRITTEN_UNVERIFIED=true ;;
+      forced-unreachable) IPV6_FORCE_IPV4=true ;;
+    esac
+    detect_network_stack >"$work/execution-$scenario.log"
+    finalize_ipv6_stack 2>"$work/execution-$scenario.warn"
+    print_report >"$work/execution-$scenario.report"
+
+    expected_warning=''
+    case "$scenario" in
+      unreachable|restored-unreachable) expected_warning=$unreachable_warning ;;
+      unverified-unreachable) expected_warning="$unreachable_warning"$'\n'"$unverified_warning" ;;
+      restored-no-route) expected_warning=$restored_warning ;;
+    esac
+    [[ $(<"$work/execution-$scenario.warn") == "$expected_warning" ]] || fail "$scenario: unexpected IPv6 warnings"
+    case "$scenario" in
+      unreachable|restored-unreachable|unverified-unreachable)
+        grep -A1 -F '网络栈        : ipv4（策略 auto）' "$work/execution-$scenario.report" |
+          grep -Fq 'IPv6 提示     : 有地址和路由但不通，建议改用 IPv4-only' || fail "$scenario: IPv6 report row missing or misplaced" ;;
+      *)
+        if grep -Fq 'IPv6 提示' "$work/execution-$scenario.report"; then fail "$scenario: unexpected IPv6 report row"; fi ;;
+    esac
+    if [[ "$scenario" == forced-unreachable && "$IPV6_UNREACHABLE" != true ]]; then
+      fail 'forced IPv4 fixture did not reproduce unreachable IPv6'
+    fi
+  done
+)
+grep -Fxq '[INFO] Selected Network Stack: dual' "$work/execution-reachable.log" || fail 'reachable IPv6 did not select dual'
+
 if (
   check_ssh_change_prerequisites() { :; }
   ssh_listener_addresses() { echo '0.0.0.0:45670'; }
