@@ -5878,6 +5878,10 @@ REINSTALL_KEYS_DISCARDED=0
 REINSTALL_KEYS_NEED_PASTE=false
 REINSTALL_KEYS_PASTE_REASON=''
 REINSTALL_KEY_PASTED_INDEX=-1
+# Set by reinstall_select_keys: the SHA256 fingerprint of the key this SSH session logged in with
+# (empty: unknown), and how many keys the user chose not to take to the new system.
+REINSTALL_SESSION_FP=''
+REINSTALL_KEYS_DESELECTED=0
 REINSTALL_KEYS_FILE_OVERRIDE=''
 REINSTALL_ROOT_PASS=''
 REINSTALL_ROOT_HASH=''
@@ -6431,6 +6435,7 @@ reinstall_check_ipv4() {
 # 12. IPv6（可选）：0 条默认路由不配置，多于 1 条拒绝
 reinstall_check_ipv6() {
   local -a v6_routes=() v6_addrs=() cidrs=() extras=()
+  local -A v6_kinds=()
   local route line dynamic=false src c
   REINSTALL_V6_MODE='none' REINSTALL_V6_IFACE='' REINSTALL_V6_ADDR='' REINSTALL_V6_GW='' REINSTALL_V6_EXTRA=''
   mapfile -t v6_routes < <(reinstall_ip -6 route show default | sed '/^[[:space:]]*$/d' || true)
@@ -6438,7 +6443,16 @@ reinstall_check_ipv6() {
     log '未检测到 IPv6 默认路由，重装后不配置 IPv6'
     return 0
   fi
-  (( ${#v6_routes[@]} == 1 )) || reinstall_fail "存在多条 IPv6 默认路由（当前 ${#v6_routes[@]} 条）"
+  # dhcpcd and the kernel may both install the RA route: same gateway and NIC, only the metric
+  # differs. Those count as one; a route without via or dev is one more kind (empty value).
+  for line in "${v6_routes[@]}"; do
+    v6_kinds["$(reinstall_route_field via "$line")|$(reinstall_route_field dev "$line")"]=1
+  done
+  (( ${#v6_kinds[@]} == 1 )) ||
+    reinstall_fail "存在多条不同的 IPv6 默认路由（当前 ${#v6_routes[@]} 条，网关或网卡不同）"
+  if (( ${#v6_routes[@]} > 1 )); then
+    log "IPv6 默认路由有 ${#v6_routes[@]} 条，网关和网卡相同，按 1 条处理"
+  fi
   route=${v6_routes[0]}
   REINSTALL_V6_GW=$(reinstall_route_field via "$route")
   REINSTALL_V6_IFACE=$(reinstall_route_field dev "$route")
@@ -6594,7 +6608,7 @@ reinstall_generate_password() {
 }
 
 reinstall_print_summary() {
-  local fp i v4="静态 $REINSTALL_V4_ADDR/$REINSTALL_V4_PREFIX，网关 $REINSTALL_V4_GW"
+  local count i note v4="静态 $REINSTALL_V4_ADDR/$REINSTALL_V4_PREFIX，网关 $REINSTALL_V4_GW"
   if [[ "$REINSTALL_V4_MODE" == dhcp ]]; then v4="DHCP（当前 $REINSTALL_V4_ADDR/$REINSTALL_V4_PREFIX）"; fi
   ui_use_target out
   printf '\n'
@@ -6607,8 +6621,17 @@ reinstall_print_summary() {
   if [[ -n "$REINSTALL_KEYS_FILE_OVERRIDE" ]]; then
     ui_box_line_color "$C_YELLOW" "测试：公钥文件改读 $REINSTALL_KEYS_FILE_OVERRIDE"
   fi
-  if [[ "$REINSTALL_HOST_VALID" == true ]]; then
+  if [[ "$REINSTALL_HOST_VALID" == true && "$REINSTALL_NEW_HOST" == "$REINSTALL_HOST" ]]; then
     ui_box_line "主机名：$REINSTALL_NEW_HOST"
+  elif [[ "$REINSTALL_HOST_VALID" == true ]]; then
+    # Only the case differs: the confirmation still asks for this machine's hostname as it is.
+    note="（新系统用小写；确认时请输入本机主机名 $REINSTALL_HOST）"
+    if (( $(ui_display_width "主机名：$REINSTALL_NEW_HOST$note") <= UI_WIDTH - 4 )); then
+      ui_box_line "主机名：$REINSTALL_NEW_HOST$note"
+    else
+      ui_box_line "主机名：$REINSTALL_NEW_HOST"
+      ui_box_line "$note"
+    fi
   else
     ui_box_line_color "$C_YELLOW" '当前主机名不合法，新系统将使用 debian'
   fi
@@ -6623,34 +6646,155 @@ reinstall_print_summary() {
   esac
   if [[ -n "$REINSTALL_V6_EXTRA" ]]; then ui_box_line "IPv6 附加地址：$REINSTALL_V6_EXTRA"; fi
   ui_box_line_color "${C_BOLD}${C_YELLOW}" '重装后 SSH 只允许公钥登录（密码登录已关闭）'
-  ui_box_line "SSH 端口 22；公钥 ${#REINSTALL_KEYS[@]} 把（丢弃 $REINSTALL_KEYS_DISCARDED 行）"
+  count="SSH 端口 22；公钥 ${#REINSTALL_KEYS[@]} 把（丢弃 $REINSTALL_KEYS_DISCARDED 行）"
+  if (( REINSTALL_KEYS_DESELECTED > 0 )); then count+="（按你的选择去掉 $REINSTALL_KEYS_DESELECTED 把）"; fi
+  ui_box_line "$count"
   for i in "${!REINSTALL_KEY_FPS[@]}"; do
-    fp=${REINSTALL_KEY_FPS[i]}
-    if [[ "$(reinstall_key_type "${REINSTALL_KEYS[i]}")" == ssh-dss ]]; then fp+='（ssh-dss，新系统不支持）'; fi
-    if [[ "${REINSTALL_KEY_HAS_OPTS[i]:-false}" == true ]]; then fp+='（带限制选项）'; fi
-    if (( i == REINSTALL_KEY_PASTED_INDEX )); then fp+='（当场粘贴）'; fi
-    ui_box_line "  $fp"
+    ui_box_line "  [$((i + 1))] ${REINSTALL_KEY_FPS[i]}$(reinstall_key_marks "$i")"
   done
   ui_box_line "root 密码：$REINSTALL_ROOT_PASS" "root 密码：${C_BOLD}${C_YELLOW}${REINSTALL_ROOT_PASS}${C_RESET}"
   ui_box_line '仅用于 VNC 控制台登录，请存进密码管理器；商家面板显示的旧密码会失效'
   ui_box_bottom
 }
 
+# Print the summary markers of REINSTALL_KEYS[i]; the current session's key (reinstall_select_keys)
+# is marked only when $2 is session.
+reinstall_key_marks() {
+  local i=$1 marks=''
+  if [[ "$(reinstall_key_type "${REINSTALL_KEYS[i]}")" == ssh-dss ]]; then marks+='（ssh-dss，新系统不支持）'; fi
+  if [[ "${REINSTALL_KEY_HAS_OPTS[i]:-false}" == true ]]; then marks+='（带限制选项）'; fi
+  if (( i == REINSTALL_KEY_PASTED_INDEX )); then marks+='（当场粘贴）'; fi
+  if [[ "${2:-}" == session ]]; then marks+='（当前会话，不能去掉）'; fi
+  printf '%s' "$marks"
+}
+
+# The SHA256:... field of an `ssh-keygen -l` line.
+reinstall_fp_field() {
+  local fp=${1#*[[:space:]]}
+  printf '%s' "${fp%%[[:space:]]*}"
+}
+
+# Let the user leave keys out of the new system's authorized_keys. Only asked when there is more
+# than one key and the key this SSH session logged in with is known and matches at least one line
+# that can log in to the new system and carries no options at all (expiry-time=, from= and the like
+# are not judged one by one); every line with that fingerprint stays. Anything else keeps
+# every key. Only the arrays change: nothing on this machine is written.
+reinstall_select_keys() {
+  local n=${#REINSTALL_KEYS[@]} answer='' tok bad k i loginable=false
+  local -a protected=() toks=() keys=() fps=() opts=()
+  local -A drop=()
+  REINSTALL_KEYS_DESELECTED=0
+  REINSTALL_SESSION_FP=$(audit_session_key 2>/dev/null) || REINSTALL_SESSION_FP=''
+  if [[ ! "$REINSTALL_SESSION_FP" =~ ^SHA256:[A-Za-z0-9+/]+$ ]]; then REINSTALL_SESSION_FP=''; fi
+  (( n > 1 )) || return 0
+  for (( i = 0; i < n; i++ )); do
+    protected[i]=false
+    if [[ -n "$REINSTALL_SESSION_FP" && "$(reinstall_fp_field "${REINSTALL_KEY_FPS[i]}")" == "$REINSTALL_SESSION_FP" ]]; then
+      protected[i]=true
+      if reinstall_key_loginable "${REINSTALL_KEYS[i]}" && [[ "${REINSTALL_KEY_HAS_OPTS[i]:-false}" != true ]]; then loginable=true; fi
+    fi
+  done
+  if [[ "$loginable" != true ]]; then
+    log "无法确定当前会话使用的钥匙：为防止被锁在新系统外，全部 $n 把公钥都会带到新系统"
+    return 0
+  fi
+  ui_use_target out
+  printf '\n'
+  ui_box_top '现有公钥'
+  for (( i = 0; i < n; i++ )); do
+    if [[ "${protected[i]}" == true ]]; then k=session; else k=''; fi
+    ui_box_line "[$((i + 1))] ${REINSTALL_KEY_FPS[i]}$(reinstall_key_marks "$i" "$k")"
+  done
+  ui_box_bottom
+  while true; do
+    answer=''
+    read_tty '要去掉哪些公钥？输入编号（空格分隔），直接回车 = 全部保留: ' answer
+    IFS=$' \t' read -r -a toks <<<"$answer" || true
+    (( ${#toks[@]} > 0 )) || return 0
+    drop=() bad=false k=''
+    for tok in "${toks[@]}"; do
+      if [[ ! "$tok" =~ ^[0-9]{1,4}$ ]] || (( 10#$tok < 1 || 10#$tok > n )) || [[ -n "${drop[$((10#$tok - 1))]+x}" ]]; then
+        bad=true
+        break
+      fi
+      drop[$((10#$tok - 1))]=1
+      if [[ -z "$k" && "${protected[10#$tok - 1]}" == true ]]; then k=$((10#$tok)); fi
+    done
+    if [[ "$bad" == true ]]; then
+      warn "请输入 1～$n 之间的编号，用空格分隔、不要重复；直接回车 = 全部保留。"
+      continue
+    fi
+    if [[ -n "$k" ]]; then
+      warn "第 $k 把是当前会话使用的钥匙，不能去掉。"
+      continue
+    fi
+    break
+  done
+  k=-1
+  for (( i = 0; i < n; i++ )); do
+    [[ -z "${drop[$i]+x}" ]] || continue
+    if (( i == REINSTALL_KEY_PASTED_INDEX )); then k=${#keys[@]}; fi
+    keys+=("${REINSTALL_KEYS[i]}") fps+=("${REINSTALL_KEY_FPS[i]}") opts+=("${REINSTALL_KEY_HAS_OPTS[i]:-false}")
+  done
+  REINSTALL_KEYS=("${keys[@]}") REINSTALL_KEY_FPS=("${fps[@]}") REINSTALL_KEY_HAS_OPTS=("${opts[@]}")
+  REINSTALL_KEY_PASTED_INDEX=$k
+  REINSTALL_KEYS_DESELECTED=${#drop[@]}
+  log "已按你的选择去掉 $REINSTALL_KEYS_DESELECTED 把公钥，带到新系统 ${#REINSTALL_KEYS[@]} 把"
+}
+
+# Show the root password once more on its own and only go on once its last 4 characters are typed
+# back, so it has really been saved. Shown on the same output as the summary; written nowhere else.
+reinstall_confirm_password() {
+  local answer='' tail=${REINSTALL_ROOT_PASS: -4}
+  ui_use_target out
+  printf '\n'
+  ui_box_top '请现在保存 root 密码'
+  ui_box_line "root 密码：$REINSTALL_ROOT_PASS" "root 密码：${C_BOLD}${C_YELLOW}${REINSTALL_ROOT_PASS}${C_RESET}"
+  ui_box_line '仅用于 VNC 控制台登录；重装后商家面板显示的旧密码会失效'
+  ui_box_line '复制保存好后，输入密码的最后 4 位继续（区分大小写）'
+  ui_box_line 'Ctrl+C 退出，不会开始重装'
+  ui_box_bottom
+  while true; do
+    answer=''
+    read_tty '输入密码的最后 4 位: ' answer warn
+    answer=${answer#"${answer%%[![:space:]]*}"}
+    answer=${answer%"${answer##*[![:space:]]}"}
+    if [[ "$answer" == "$tail" ]]; then return 0; fi
+    warn '与密码最后 4 位不一致，请对照上面的密码重新输入。'
+  done
+}
+
+# The input echoed back in a warning: unprintable characters removed, cut to 64 characters. Only
+# here UTF-8 is used, so multibyte characters count whole and C1 controls are removed as well.
+reinstall_shown_input() {
+  local LC_ALL=C.UTF-8 s=$1
+  s=${s//[![:print:]]/}
+  printf '%s' "${s:0:64}"
+}
+
+# Nothing has been changed yet: a wrong hostname only asks again; Ctrl+C goes through the usual
+# signal handling.
 reinstall_confirm() {
-  local answer=''
+  local answer='' shown
   CURRENT_STEP='重装确认'
   reinstall_generate_password
+  reinstall_select_keys
   reinstall_print_summary
   while true; do
+    answer=''
     read_tty "请输入本机主机名 $REINSTALL_HOST 以确认清空整机并重装：" answer warn
-    if [[ -n "${answer//[[:space:]]/}" ]]; then break; fi
-    printf '请输入主机名 %s 以确认，或 Ctrl+C 退出（输错将取消）\n' "$REINSTALL_HOST" >/dev/tty
+    answer=${answer#"${answer%%[![:space:]]*}"}
+    answer=${answer%"${answer##*[![:space:]]}"}
+    if [[ -z "$answer" ]]; then
+      printf '请输入主机名 %s 以确认，或 Ctrl+C 退出\n' "$REINSTALL_HOST" >/dev/tty
+      continue
+    fi
+    if [[ "$answer" == "$REINSTALL_HOST" ]]; then break; fi
+    shown=$(reinstall_shown_input "$answer")
+    warn "输入的「${shown}」与主机名 $REINSTALL_HOST 不一致（区分大小写），请重新输入，或 Ctrl+C 退出"
   done
-  if [[ "$answer" != "$REINSTALL_HOST" ]]; then
-    log '已取消，未做任何修改'
-    exit 0
-  fi
   log '主机名确认通过。'
+  reinstall_confirm_password
 }
 
 # Runs after the hostname confirmation and before anything is written under /boot, so a failure
@@ -6981,6 +7125,38 @@ render_interfaces() {
 EOF
 }
 
+# POSIX sh used by late.sh for a DHCP IPv4: the provider may answer ARP for the leased address
+# (proxy ARP), and dhcpcd's address conflict check then drops the lease in a loop. Add noarp to
+# <root>/etc/dhcpcd.conf once. Every failure is only logged: late.sh runs under set -eu and this
+# must never make the installation fail.
+reinstall_emit_dhcpcd_lib() {
+  cat <<'EOF'
+ensure_dhcpcd_noarp() {
+    dn_conf="$1/etc/dhcpcd.conf"
+    if [ ! -f "$dn_conf" ]; then
+        log_msg "late: $dn_conf not found, noarp not added"
+        return 0
+    fi
+    dn_rc=0
+    grep -Eq '^[[:space:]]*noarp[[:space:]]*$' "$dn_conf" 2>/dev/null || dn_rc=$?
+    if [ "$dn_rc" -eq 0 ]; then
+        log_msg "late: dhcpcd noarp already present"
+        return 0
+    fi
+    if [ "$dn_rc" -ne 1 ]; then
+        log_msg "late: cannot read $dn_conf, noarp not added"
+        return 0
+    fi
+    if ! (printf '\n# Added by 404-vps-tools [9]: the provider may answer ARP for the leased address (proxy ARP);\n# dhcpcd'\''s address conflict check would then drop the lease in a loop.\nnoarp\n' >> "$dn_conf") 2>/dev/null; then
+        log_msg "late: failed to add noarp to $dn_conf"
+        return 0
+    fi
+    log_msg "late: dhcpcd noarp added"
+    return 0
+}
+EOF
+}
+
 reinstall_write_early_sh() {
   local out=$1
   {
@@ -7112,15 +7288,18 @@ set -eu
 # shellcheck source=/dev/null
 . /404/net.env
 
+# Logging must never stop late.sh (set -e): a failed write is ignored.
 log_msg() {
     logger -t 404-reinstall "$*" || true
-    printf '404-reinstall: %s\n' "$*"
+    printf '404-reinstall: %s\n' "$*" || true
 }
 
 EOF
     reinstall_emit_find_iface_lib
     printf '\n'
     reinstall_emit_render_lib
+    printf '\n'
+    reinstall_emit_dhcpcd_lib
     cat <<'EOF'
 
 v4_if=$(find_iface_by_mac "$IPV4_MAC")
@@ -7134,6 +7313,11 @@ log_msg "late.sh: v4_if=$v4_if v6_if=${v6_if:-none}"
 # 1. /target/etc/network/interfaces
 mkdir -p /target/etc/network /target/etc/network/interfaces.d
 render_interfaces "$v4_if" "$v6_if" > /target/etc/network/interfaces
+
+# 1b. DHCP IPv4: keep dhcpcd from dropping a lease the provider answers ARP for.
+if [ "$IPV4_MODE" = "dhcp" ]; then
+    ensure_dhcpcd_noarp /target
+fi
 
 # 2. /target/etc/resolv.conf
 {
@@ -7170,6 +7354,10 @@ cat /target/etc/ssh/sshd_config.d/00-404-reinstall.conf
 log_msg "=== /target/root/.ssh/authorized_keys ==="
 ls -la /target/root/.ssh/authorized_keys
 cat /target/root/.ssh/authorized_keys
+if [ "$IPV4_MODE" = "dhcp" ]; then
+    log_msg "=== /target/etc/dhcpcd.conf (noarp lines) ==="
+    grep -n noarp /target/etc/dhcpcd.conf || true
+fi
 log_msg "late.sh finished successfully."
 EOF
   } >"$out"

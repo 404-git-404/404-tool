@@ -11,6 +11,8 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+# box_text <file>: every line with the box borders and the padding removed.
+box_text() { sed -E 's/^[^ ]+ //; s/ +[^ ]+$//' "$1"; }
 
 # Terminal output (prompts and re-ask hints) goes to a plain file instead of the real /dev/tty;
 # every reply comes from a read_tty double. Removing the file simulates a missing terminal.
@@ -49,6 +51,11 @@ install_fakes() {
       -:unset) sed -i "/^${3}=/d" "$FAKE_GRUBENV" ;;
       *) return 1 ;;
     esac
+  }
+  # The key this SSH session logged in with: FAKE_SESSION_FP, or unknown when it is empty.
+  audit_session_key() {
+    [[ -n "${FAKE_SESSION_FP:-}" ]] || return 1
+    printf '%s\n' "$FAKE_SESSION_FP"
   }
 }
 
@@ -101,6 +108,36 @@ expect_die() {
   (( rc != 0 )) || { printf '%s\n' "$out" >&2; fail "$name: expected failure"; }
   grep -Fq -- "$msg" <<<"$out" || { printf '%s\n' "$out" >&2; fail "$name: missing [$msg]"; }
   printf '%s\n' "$out" >"$work/last.out"
+}
+
+# A scripted terminal: REPLIES answer read_tty in order and every prompt is logged to
+# paste.prompts; reply numbers (1-based) listed in PASTE_MULTI behave as if more pasted lines
+# followed and were discarded. Running out of replies fails, so a re-ask loop cannot hang.
+paste_fakes() {
+  REPLY_I=0
+  : >"$work/paste.prompts"
+  read_tty() {
+    (( REPLY_I < ${#REPLIES[@]} )) || fail "unexpected prompt: $1"
+    printf '%s\n' "$1" >>"$work/paste.prompts"
+    printf -v "$2" '%s' "${REPLIES[REPLY_I]}"
+    REPLY_I=$((REPLY_I + 1))
+  }
+  reinstall_drain_tty() { [[ " ${PASTE_MULTI:-} " == *" $REPLY_I "* ]]; }
+}
+
+# The two confirmation prompts of reinstall_confirm answered correctly: the hostname, then the
+# last 4 characters of the root password (use_host: FixturePassword12345).
+hostname_prompt='请输入本机主机名 vps-test 以确认清空整机并重装：'
+pass_prompt='输入密码的最后 4 位: '
+keys_prompt='要去掉哪些公钥？输入编号（空格分隔），直接回车 = 全部保留: '
+confirm_tty() {
+  read_tty() {
+    if [[ "$1" == "$pass_prompt" ]]; then
+      printf -v "$2" '%s' "${REINSTALL_ROOT_PASS: -4}"
+    else
+      printf -v "$2" '%s' "$REINSTALL_HOST"
+    fi
+  }
 }
 
 # ---- 1. IPv4 parsing ----------------------------------------------------------
@@ -191,11 +228,45 @@ t_v6_none() {
 }
 expect_ok 'IPv6 without default route' t_v6_none
 
+if grep -Fq '按 1 条处理' "$work/last.out"; then fail 'single IPv6 default route logged as merged'; fi
+
 t_v6_two_routes() {
   FAKE_V6_ROUTE=$'default via 2001:db8:ff::1 dev eth0 metric 1024\ndefault via 2001:db8:ff::2 dev eth1 metric 1024'
   reinstall_check_ipv6
 }
-expect_die 'IPv6 two default routes' '无法重装：存在多条 IPv6 默认路由（当前 2 条）' t_v6_two_routes
+expect_die 'IPv6 two default routes' '无法重装：存在多条不同的 IPv6 默认路由（当前 2 条，网关或网卡不同）' t_v6_two_routes
+
+# dhcpcd and the kernel both handle the RA: same gateway and NIC, only the metric differs -> one.
+t_v6_same_routes() {
+  FAKE_V6_ROUTE=$'default via fe80::1 dev eth0 proto ra metric 1002 pref medium\ndefault via fe80::1 dev eth0 proto ra metric 1024 expires 1790sec hoplimit 64 pref medium'
+  FAKE_ADDR6[eth0]='2: eth0    inet6 2001:db8:1:0:5054:ff:fe12:3456/64 scope global dynamic mngtmpaddr noprefixroute \       valid_lft 86000sec preferred_lft 14000sec'
+  reinstall_check_ipv6
+  [[ "$REINSTALL_V6_MODE" == auto && "$REINSTALL_V6_GW" == fe80::1 && "$REINSTALL_V6_IFACE" == eth0 ]] ||
+    fail "v6 same routes: $REINSTALL_V6_MODE $REINSTALL_V6_GW $REINSTALL_V6_IFACE"
+}
+expect_ok 'IPv6 two default routes with the same gateway and NIC' t_v6_same_routes
+grep -Fxq '[INFO] IPv6 默认路由有 2 条，网关和网卡相同，按 1 条处理' "$work/last.out" || fail 'merged IPv6 default routes not logged'
+t_v6_routes_gw() {
+  FAKE_V6_ROUTE=$'default via fe80::1 dev eth0 proto ra metric 1002\ndefault via fe80::2 dev eth0 proto ra metric 1024'
+  reinstall_check_ipv6
+}
+expect_die 'IPv6 two default routes, different gateways' '无法重装：存在多条不同的 IPv6 默认路由（当前 2 条，网关或网卡不同）' t_v6_routes_gw
+t_v6_routes_dev() {
+  FAKE_V6_ROUTE=$'default via fe80::1 dev eth0 proto ra metric 1002\ndefault via fe80::1 dev eth1 proto ra metric 1024'
+  reinstall_check_ipv6
+}
+expect_die 'IPv6 two default routes, different NICs' '无法重装：存在多条不同的 IPv6 默认路由（当前 2 条，网关或网卡不同）' t_v6_routes_dev
+# A route without dev is a kind of its own; two of them still fail on the missing field.
+t_v6_routes_nodev() {
+  FAKE_V6_ROUTE=$'default via fe80::1 dev eth0 metric 1002\ndefault via fe80::1 metric 1024'
+  reinstall_check_ipv6
+}
+expect_die 'IPv6 default routes, one without dev' '无法重装：存在多条不同的 IPv6 默认路由（当前 2 条，网关或网卡不同）' t_v6_routes_nodev
+t_v6_routes_nodev_twice() {
+  FAKE_V6_ROUTE=$'default via fe80::1 metric 1002\ndefault via fe80::1 metric 1024'
+  reinstall_check_ipv6
+}
+expect_die 'IPv6 default routes, both without dev' '无法重装：无法解析 IPv6 默认路由的网关或网卡' t_v6_routes_nodev_twice
 
 # IPv4 and IPv6 on two different NICs, including MAC lookup through the fake /sys.
 t_dual_nic() {
@@ -346,8 +417,10 @@ t_invalid_hostname_flow() {
   grep -Fxq 'd-i netcfg/get_hostname string debian' "$work/preseed-badhost.cfg" || fail 'preseed get_hostname not debian'
   grep -Fxq 'd-i netcfg/hostname string debian' "$work/preseed-badhost.cfg" || fail 'preseed hostname not debian'
   reinstall_generate_password() { :; }
-  read_tty() { [[ "$1" == *'VPS_Test'* ]] || fail "confirm prompt: $1"; printf -v "$2" '%s' 'VPS_Test'; }
+  REPLIES=('VPS_Test' '2345')
+  paste_fakes
   reinstall_confirm
+  [[ "$(cat "$work/paste.prompts")" == $'请输入本机主机名 VPS_Test 以确认清空整机并重装：\n'"$pass_prompt" ]] || fail "confirm prompts: $(cat "$work/paste.prompts")"
 }
 expect_ok 'invalid hostname: summary, preseed and confirmation' t_invalid_hostname_flow
 grep -Fq '当前主机名不合法，新系统将使用 debian' "$work/last.out" || fail 'invalid hostname summary line'
@@ -362,10 +435,29 @@ t_valid_hostname_summary() {
   reinstall_print_summary
 }
 expect_ok 'valid hostname summary' t_valid_hostname_summary
-grep -Fq '主机名：vps-test' "$work/last.out" || fail 'lowercased hostname not shown'
+box_text "$work/last.out" | grep -Fxq '主机名：vps-test（新系统用小写；确认时请输入本机主机名 VPS-Test）' || fail 'lowercased hostname not explained'
 grep -Fq 'IPv6：不配置（当前系统没有 IPv6 默认路由；若面板分配了 IPv6，重装后需手动添加）' "$work/last.out" || fail 'missing IPv6 no-default-route guidance'
 if grep -Fq '不合法' "$work/last.out"; then fail 'valid hostname reported as invalid'; fi
 if grep -Fq '将先安装 gpgv' "$work/last.out"; then fail 'gpgv line shown although gpgv is present'; fi
+# The note fits on the hostname line within 72 columns, or gets a line of its own; none when the
+# hostname is already lowercase.
+t_hostname_case_summary() {
+  use_host
+  UI_WIDTH=72
+  REINSTALL_V6_MODE=none
+  REINSTALL_HOST=$1
+  reinstall_pick_new_hostname
+  reinstall_print_summary
+}
+expect_ok 'hostname case note on one line' t_hostname_case_summary 'x9wnrZWh'
+box_text "$work/last.out" | grep -Fxq '主机名：x9wnrzwh（新系统用小写；确认时请输入本机主机名 x9wnrZWh）' || fail 'short hostname note not on one line'
+expect_ok 'hostname case note on its own line' t_hostname_case_summary 'Vps-Test-Long-Name'
+box_text "$work/last.out" >"$work/summary.text"
+grep -Fx -A 1 '主机名：vps-test-long-name' "$work/summary.text" | tail -n 1 | grep -Fxq '（新系统用小写；确认时请输入本机主机名 Vps-Test-Long-Name）' ||
+  fail "long hostname note not on the next line: $(grep -F -A 1 '主机名：' "$work/summary.text")"
+expect_ok 'hostname without a case difference' t_hostname_case_summary 'vps-test'
+box_text "$work/last.out" | grep -Fxq '主机名：vps-test' || fail 'lowercase hostname line changed'
+if grep -Fq '新系统用小写' "$work/last.out"; then fail 'case note shown for a lowercase hostname'; fi
 
 # ---- 4. preseed and net.env ---------------------------------------------------
 
@@ -794,13 +886,17 @@ t_missing_gpgv_flow() {
   REINSTALL_TEST_MODE='dry-run'
   REINSTALL_NEED_GPGV=true
   reinstall_generate_password() { :; }
-  read_tty() { printf -v "$2" '%s' "$REINSTALL_HOST"; }
+  # dry-run asks for the hostname and the password's last 4 characters too (a wrong one first).
+  REPLIES=('vps-test' '2346' '2345')
+  paste_fakes
   apt_get() {
     local IFS=' '
     printf 'apt_get %s\n' "$*" >>"$fix/order.log"
     [[ "$REINSTALL_ARMED" == false && ! -e "$REINSTALL_BOOT_TMP_DIR" ]] || fail 'gpgv installed after arming'
   }
   run_reinstall
+  (( REPLY_I == 3 )) || fail "dry-run confirmation asked $REPLY_I times"
+  [[ "$(cat "$work/paste.prompts")" == "$hostname_prompt"$'\n'"$pass_prompt"$'\n'"$pass_prompt" ]] || fail "dry-run prompts: $(cat "$work/paste.prompts")"
   [[ "$REINSTALL_NEED_GPGV" == false ]] || fail 'gpgv still flagged after install'
   [[ ! -e "$REINSTALL_BOOT_DIR" && ! -e "$REINSTALL_BOOT_TMP_DIR" ]] || fail 'dry-run with gpgv install left files'
 }
@@ -817,7 +913,7 @@ t_gpgv_update_fails() {
   install_download_fakes
   REINSTALL_NEED_GPGV=true
   reinstall_generate_password() { :; }
-  read_tty() { printf -v "$2" '%s' "$REINSTALL_HOST"; }
+  confirm_tty
   apt_get() { local IFS=' '; printf 'apt_get %s\n' "$*" >>"$fix/order.log"; [[ "$1" != update ]]; }
   run_reinstall
 }
@@ -836,7 +932,7 @@ t_gpgv_install_fails() {
   install_download_fakes
   REINSTALL_NEED_GPGV=true
   reinstall_generate_password() { :; }
-  read_tty() { printf -v "$2" '%s' "$REINSTALL_HOST"; }
+  confirm_tty
   apt_get() { [[ "$1" != install ]] || return 100; }
   run_reinstall
 }
@@ -1004,6 +1100,109 @@ for v6_sh in "${v6_shells[@]}"; do
   [[ "$out" == "404-reinstall: early net: failed to write $conf/eth0/disable_ipv6"$'\nrc=0' ]] || fail "$v6_sh: unwritable entry output: $out"
   for d in default all eth1; do [[ "$(cat "$conf/$d/disable_ipv6")" == 1 ]] || fail "$v6_sh: $d/disable_ipv6 not written after a failure"; done
 done
+
+# ---- late.sh: dhcpcd noarp for a DHCP IPv4 ----------------------------------------
+# ensure_dhcpcd_noarp, cut from the generated late.sh, under set -eu with sh and dash and a
+# temporary directory as the root.
+late_fn() { awk -v f="$1() {" '$0 == f {p=1} p {print} p && $0 == "}" {exit}' "$gen/late.sh"; }
+{
+  printf 'set -eu\n'
+  late_fn log_msg
+  late_fn ensure_dhcpcd_noarp
+  printf 'ensure_dhcpcd_noarp "$1"\necho "rc=$?"\n'
+} >"$work/noarp.sh"
+grep -Fxq 'ensure_dhcpcd_noarp() {' "$work/noarp.sh" || fail 'ensure_dhcpcd_noarp not found in late.sh'
+noarp_block=$'\n# Added by 404-vps-tools [9]: the provider may answer ARP for the leased address (proxy ARP);\n# dhcpcd\'s address conflict check would then drop the lease in a loop.\nnoarp\n'
+for v6_sh in "${v6_shells[@]}"; do
+  nroot="$work/noarp-$v6_sh"
+  rm -rf -- "$nroot"
+  mkdir -p "$nroot/etc"
+  # No dhcpcd.conf: only logged, nothing created.
+  out=$(PATH="$fake:$PATH" FAKE_SYSLOG="$work/syslog" "$v6_sh" "$work/noarp.sh" "$nroot" 2>&1) || fail "$v6_sh: noarp without dhcpcd.conf exited: $out"
+  [[ "$out" == "404-reinstall: late: $nroot/etc/dhcpcd.conf not found, noarp not added"$'\nrc=0' ]] || fail "$v6_sh: noarp without dhcpcd.conf output: $out"
+  [[ ! -e "$nroot/etc/dhcpcd.conf" ]] || fail "$v6_sh: noarp created dhcpcd.conf"
+  # noarp already there (with blanks around it): unchanged.
+  printf 'hostname\n  noarp \t\nduid\n' >"$nroot/etc/dhcpcd.conf"
+  cp -- "$nroot/etc/dhcpcd.conf" "$nroot/before"
+  out=$(PATH="$fake:$PATH" FAKE_SYSLOG="$work/syslog" "$v6_sh" "$work/noarp.sh" "$nroot" 2>&1) || fail "$v6_sh: noarp present exited: $out"
+  [[ "$out" == $'404-reinstall: late: dhcpcd noarp already present\nrc=0' ]] || fail "$v6_sh: noarp present output: $out"
+  cmp -s -- "$nroot/before" "$nroot/etc/dhcpcd.conf" || fail "$v6_sh: noarp present changed dhcpcd.conf"
+  # Missing (a commented or longer word does not count, no newline at the end): appended once,
+  # the original content untouched; a second run finds it.
+  printf '# noarp\nnoarpx\nhostname\noption rapid_commit' >"$nroot/etc/dhcpcd.conf"
+  cp -- "$nroot/etc/dhcpcd.conf" "$nroot/before"
+  out=$(PATH="$fake:$PATH" FAKE_SYSLOG="$work/syslog" "$v6_sh" "$work/noarp.sh" "$nroot" 2>&1) || fail "$v6_sh: noarp add exited: $out"
+  [[ "$out" == $'404-reinstall: late: dhcpcd noarp added\nrc=0' ]] || fail "$v6_sh: noarp add output: $out"
+  [[ "$(cat "$nroot/etc/dhcpcd.conf"; printf x)" == "$(cat "$nroot/before")${noarp_block}x" ]] || fail "$v6_sh: noarp add content: $(cat "$nroot/etc/dhcpcd.conf")"
+  [[ "$(grep -c '^noarp$' "$nroot/etc/dhcpcd.conf")" == 1 && "$(tail -n 1 "$nroot/etc/dhcpcd.conf")" == noarp ]] || fail "$v6_sh: noarp line"
+  [[ "$(sed -n 4p "$nroot/etc/dhcpcd.conf")" == 'option rapid_commit' ]] || fail "$v6_sh: last original line not ended before the block"
+  out=$(PATH="$fake:$PATH" FAKE_SYSLOG="$work/syslog" "$v6_sh" "$work/noarp.sh" "$nroot" 2>&1) || fail "$v6_sh: noarp second run exited: $out"
+  [[ "$out" == $'404-reinstall: late: dhcpcd noarp already present\nrc=0' ]] || fail "$v6_sh: noarp second run output: $out"
+  [[ "$(grep -c '^noarp$' "$nroot/etc/dhcpcd.conf")" == 1 ]] || fail "$v6_sh: noarp added twice"
+  # Write failure: logged, rc 0, file unchanged. root ignores the file mode, so only as a user.
+  if (( EUID != 0 )); then
+    printf 'hostname\n' >"$nroot/etc/dhcpcd.conf"
+    chmod 0444 -- "$nroot/etc/dhcpcd.conf"
+    out=$(PATH="$fake:$PATH" FAKE_SYSLOG="$work/syslog" "$v6_sh" "$work/noarp.sh" "$nroot" 2>&1) || fail "$v6_sh: noarp write failure exited: $out"
+    [[ "$out" == "404-reinstall: late: failed to add noarp to $nroot/etc/dhcpcd.conf"$'\nrc=0' ]] || fail "$v6_sh: noarp write failure output: $out"
+    [[ "$(cat "$nroot/etc/dhcpcd.conf")" == hostname ]] || fail "$v6_sh: noarp write failure changed dhcpcd.conf"
+    chmod 0644 -- "$nroot/etc/dhcpcd.conf"
+    # Read failure (writable, not readable): logged, rc 0, nothing appended.
+    printf 'hostname\nnoarp\n' >"$nroot/etc/dhcpcd.conf"
+    cp -- "$nroot/etc/dhcpcd.conf" "$nroot/before"
+    chmod 0200 -- "$nroot/etc/dhcpcd.conf"
+    out=$(PATH="$fake:$PATH" FAKE_SYSLOG="$work/syslog" "$v6_sh" "$work/noarp.sh" "$nroot" 2>&1) || { chmod 0644 -- "$nroot/etc/dhcpcd.conf"; fail "$v6_sh: noarp read failure exited: $out"; }
+    chmod 0644 -- "$nroot/etc/dhcpcd.conf"
+    [[ "$out" == "404-reinstall: late: cannot read $nroot/etc/dhcpcd.conf, noarp not added"$'\nrc=0' ]] || fail "$v6_sh: noarp read failure output: $out"
+    cmp -s -- "$nroot/before" "$nroot/etc/dhcpcd.conf" || fail "$v6_sh: noarp read failure changed dhcpcd.conf: $(cat "$nroot/etc/dhcpcd.conf")"
+  else
+    printf 'note: running as root, read-only and unreadable dhcpcd.conf cases skipped\n'
+  fi
+done
+# late.sh's log_msg never fails: with stdout on a full device the next statement still runs.
+{
+  printf 'set -eu\n'
+  late_fn log_msg
+  printf 'log_msg "to a full device" >/dev/full\necho "after rc=$?"\n'
+} >"$work/late-log.sh"
+grep -Fxq 'log_msg() {' "$work/late-log.sh" || fail 'log_msg not found in late.sh'
+for v6_sh in "${v6_shells[@]}"; do
+  out=$(PATH="$fake:$PATH" FAKE_SYSLOG="$work/syslog" "$v6_sh" "$work/late-log.sh" 2>/dev/null) || fail "$v6_sh: late.sh log_msg on /dev/full stopped the script"
+  [[ "$out" == 'after rc=0' ]] || fail "$v6_sh: late.sh log_msg on /dev/full: $out"
+done
+# Generated late.sh: called only for a DHCP IPv4, right after the interfaces file is written, and
+# the dump shows the noarp lines for DHCP only.
+[[ "$(grep -c 'ensure_dhcpcd_noarp /target' "$gen/late.sh")" == 1 ]] || fail 'late.sh noarp call count'
+grep -A 2 -Fx 'if [ "$IPV4_MODE" = "dhcp" ]; then' "$gen/late.sh" | grep -Fxq '    ensure_dhcpcd_noarp /target' || fail 'late.sh noarp call not guarded by IPV4_MODE=dhcp'
+awk '/^render_interfaces "\$v4_if"/ {r=NR} /^    ensure_dhcpcd_noarp \/target$/ {c=NR} /^# 2\. / {n=NR} END {exit !(r && c && n && r < c && c < n)}' "$gen/late.sh" ||
+  fail 'late.sh noarp call not between the interfaces file and resolv.conf'
+# The whole late.sh, paths moved into $work, once per IPv4 mode.
+late_root="$work/late-run"
+mkdir -p "$late_root/bin"
+printf '#!/bin/sh\nexit 0\n' >"$late_root/bin/chown"
+chmod +x "$late_root/bin/chown"
+late_run() {
+  local mode=$1 r="$late_root/$1"
+  rm -rf -- "$r"
+  mkdir -p "$r/target/etc" "$r/404" "$r/sys/eth0"
+  printf '02:00:00:00:00:01\n' >"$r/sys/eth0/address"
+  printf 'hostname\n' >"$r/target/etc/dhcpcd.conf"
+  printf '%s\n' "$pub" >"$r/404/authorized_keys"
+  printf "IPV4_MODE='%s'\nIPV4_MAC='02:00:00:00:00:01'\nIPV4_ADDR='203.0.113.10'\nIPV4_PREFIX='32'\nIPV4_GW='198.51.100.1'\nIPV6_MODE='none'\n" "$mode" >"$r/404/net.env"
+  sed -e "s|/target|$r/target|g" -e "s|/404/|$r/404/|g" -e "s|/sys/class/net|$r/sys|g" "$gen/late.sh" >"$r/late.sh"
+  PATH="$late_root/bin:$fake:$PATH" FAKE_SYSLOG="$work/syslog" sh "$r/late.sh" >"$r/out" 2>&1 || { cat -- "$r/out" >&2; fail "late.sh ($mode) failed"; }
+}
+late_run dhcp
+grep -Fxq '404-reinstall: late: dhcpcd noarp added' "$late_root/dhcp/out" || fail 'late.sh dhcp: noarp not added'
+[[ "$(cat "$late_root/dhcp/target/etc/dhcpcd.conf")" == "hostname"$'\n'"${noarp_block%$'\n'}" ]] || fail "late.sh dhcp: dhcpcd.conf $(cat "$late_root/dhcp/target/etc/dhcpcd.conf")"
+grep -Fq '/target/etc/dhcpcd.conf (noarp lines) ===' "$late_root/dhcp/out" || fail 'late.sh dhcp: noarp dump header'
+grep -Fxq '5:noarp' "$late_root/dhcp/out" || fail 'late.sh dhcp: noarp dump line'
+grep -Fxq 'iface eth0 inet dhcp' "$late_root/dhcp/target/etc/network/interfaces" || fail 'late.sh dhcp: interfaces'
+late_run static
+[[ "$(cat "$late_root/static/target/etc/dhcpcd.conf")" == hostname ]] || fail 'late.sh static: dhcpcd.conf changed'
+if grep -Fq 'noarp' "$late_root/static/out"; then fail 'late.sh static: noarp handled for a static IPv4'; fi
+grep -Fxq 'iface eth0 inet static' "$late_root/static/target/etc/network/interfaces" || fail 'late.sh static: interfaces'
+for mode in dhcp static; do grep -Fxq '404-reinstall: late.sh finished successfully.' "$late_root/$mode/out" || fail "late.sh $mode did not finish"; done
 
 # The whole net branch with its paths moved into $work: the NIC (MAC and IPv6 conf) only appears
 # during the first one-second wait, so only the second disable call can cover it.
@@ -1252,19 +1451,7 @@ awk '/只允许公钥登录/ {a=NR} /SSH 端口 22；/ {b=NR} /SHA256:/ && !c {c
   fail 'paste is not between the identity check and the final preflight log'
 
 # ---- paste flow -----------------------------------------------------------------
-# A scripted terminal: REPLIES answer read_tty in order; reply numbers (1-based) listed in
-# PASTE_MULTI behave as if more pasted lines followed and were discarded.
-paste_fakes() {
-  REPLY_I=0
-  : >"$work/paste.prompts"
-  read_tty() {
-    (( REPLY_I < ${#REPLIES[@]} )) || fail "unexpected prompt: $1"
-    printf '%s\n' "$1" >>"$work/paste.prompts"
-    printf -v "$2" '%s' "${REPLIES[REPLY_I]}"
-    REPLY_I=$((REPLY_I + 1))
-  }
-  reinstall_drain_tty() { [[ " ${PASTE_MULTI:-} " == *" $REPLY_I "* ]]; }
-}
+# (paste_fakes, the scripted terminal, is defined with the other helpers at the top.)
 t_paste() {
   use_host
   UI_WIDTH=200 # Keep each summary line whole for grep.
@@ -1619,26 +1806,321 @@ expect_ok 'no keys file switch' t_keys_file_unset
 if grep -Fq '测试：公钥文件改读' "$work/last.out"; then fail 'keys file line shown without the switch'; fi
 
 # ---- hostname confirmation and the ready box ------------------------------------
-t_hostname_empty_then_ok() {
+# t_confirm <reply>...: reinstall_confirm with the fixture password and a scripted terminal; every
+# reply must be used.
+t_confirm() {
   use_host
-  REPLIES=('' '  ' 'vps-test')
+  UI_WIDTH=200 # Keep each box line whole for grep.
+  REPLIES=("$@")
   paste_fakes
   reinstall_generate_password() { :; }
   reinstall_confirm
-  (( REPLY_I == 3 )) || fail "hostname asked $REPLY_I times"
+  (( REPLY_I == ${#REPLIES[@]} )) || fail "only $REPLY_I of ${#REPLIES[@]} replies used"
 }
-expect_ok 'hostname: empty asks again, then passes' t_hostname_empty_then_ok
+expect_ok 'hostname: empty asks again, then passes' t_confirm '' '  ' 'vps-test' '2345'
 grep -Fq '主机名确认通过' "$work/last.out" || fail 'hostname confirmation after re-ask'
-grep -Fxq '请输入主机名 vps-test 以确认，或 Ctrl+C 退出（输错将取消）' "$work/tty" || fail 'hostname re-ask hint'
+# Each write to the terminal stand-in replaces it, so only the last hint is left to check.
+grep -Fxq '请输入主机名 vps-test 以确认，或 Ctrl+C 退出' "$work/tty" || fail 'hostname re-ask hint'
+[[ "$(grep -Fxc -- "$hostname_prompt" "$work/paste.prompts")" == 3 ]] || fail 'empty hostname not asked again'
+if grep -Fq '输错将取消' "$work/tty" "$work/last.out"; then fail 'old cancel hint still shown'; fi
 : >"$work/tty"
-# The hostname prompt is styled as a warning (whole line bold yellow when colored).
-t_hostname_style() {
+
+# A wrong hostname (case included) only asks again; nothing exits. Control characters are removed
+# from the echoed input and it is cut to 64 characters; blanks around the hostname are ignored.
+long_host=$(printf 'x%.0s' {1..80})
+expect_ok 'hostname: mismatch asks again, then passes' t_confirm 'VPS-TEST' $'bad\e[31m\tname' "$long_host" ' vps-test ' '2345'
+for line in \
+  '[WARN] 输入的「VPS-TEST」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出' \
+  '[WARN] 输入的「bad[31mname」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出' \
+  "[WARN] 输入的「${long_host:0:64}」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出"; do
+  grep -Fxq -- "$line" "$work/last.out" || fail "mismatch warning: $line"
+done
+[[ "$(grep -c '不一致（区分大小写）' "$work/last.out")" == 3 ]] || fail 'mismatch warning count'
+[[ "$(grep -Fxc -- "$hostname_prompt" "$work/paste.prompts")" == 4 ]] || fail 'mismatch not asked again'
+grep -Fq '主机名确认通过' "$work/last.out" || fail 'hostname not confirmed after mismatches'
+if grep -Fq '已取消，未做任何修改' "$work/last.out"; then fail 'mismatch still cancels'; fi
+if grep -Fq '输错将取消' "$work/tty" "$work/last.out"; then fail 'old cancel hint still shown'; fi
+: >"$work/tty"
+
+# The echo counts characters, not bytes: 65 multibyte characters show as 64 whole ones; a UTF-8
+# control (U+0085) is removed; invalid UTF-8 bytes neither break the flow nor reach the echo.
+wide_host=$(printf '界%.0s' {1..65})
+expect_ok 'hostname: echo of UTF-8 input' t_confirm "$wide_host" $'a\xc2\x85b' $'x\xff\xfey' 'vps-test' '2345'
+for line in \
+  "[WARN] 输入的「$(printf '界%.0s' {1..64})」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出" \
+  '[WARN] 输入的「ab」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出' \
+  '[WARN] 输入的「xy」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出'; do
+  grep -Fxq -- "$line" "$work/last.out" || fail "UTF-8 mismatch warning: $line"
+done
+grep '不一致（区分大小写）' "$work/last.out" >"$work/utf8.warn" || true
+[[ "$(wc -l <"$work/utf8.warn")" == 3 ]] || fail 'UTF-8 mismatch warning count'
+iconv -f UTF-8 -t UTF-8 "$work/utf8.warn" >/dev/null 2>&1 || fail 'UTF-8 mismatch warning is not valid UTF-8'
+[[ "$(grep -Fxc -- "$hostname_prompt" "$work/paste.prompts")" == 4 ]] || fail 'UTF-8 mismatch not asked again'
+grep -Fq '主机名确认通过' "$work/last.out" || fail 'hostname not confirmed after UTF-8 mismatches'
+# The comparison still uses the raw input: a hostname with a control character inside is no match.
+expect_ok 'hostname: control character inside is no match' t_confirm $'vps\xc2\x85-test' 'vps-test' '2345'
+grep -Fxq '[WARN] 输入的「vps-test」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出' "$work/last.out" ||
+  fail 'control character inside the hostname accepted'
+: >"$work/tty"
+
+# Both confirmation prompts are styled as warnings (whole line bold yellow when colored).
+t_confirm_style() {
   use_host
   reinstall_generate_password() { :; }
-  read_tty() { [[ "${3:-}" == warn ]] || fail 'hostname prompt not styled as a warning'; printf -v "$2" '%s' vps-test; }
+  read_tty() {
+    [[ "${3:-}" == warn ]] || fail "prompt not styled as a warning: $1"
+    if [[ "$1" == "$pass_prompt" ]]; then printf -v "$2" '%s' 2345; else printf -v "$2" '%s' vps-test; fi
+  }
   reinstall_confirm
 }
-expect_ok 'hostname prompt style' t_hostname_style
+expect_ok 'confirmation prompt style' t_confirm_style
+
+# Root password: its own box after the hostname, then the last 4 characters (case-sensitive,
+# blanks around ignored); anything else asks again.
+expect_ok 'password: wrong tail asks again' t_confirm 'vps-test' '' '2346' '12345' ' 2345 '
+[[ "$(grep -Fxc -- "$pass_prompt" "$work/paste.prompts")" == 4 ]] || fail 'password tail not asked again'
+[[ "$(grep -Fxc '[WARN] 与密码最后 4 位不一致，请对照上面的密码重新输入。' "$work/last.out")" == 3 ]] || fail 'password tail warning count'
+password_box=(
+  '请现在保存 root 密码'
+  'root 密码：FixturePassword12345'
+  '仅用于 VNC 控制台登录；重装后商家面板显示的旧密码会失效'
+  '复制保存好后，输入密码的最后 4 位继续（区分大小写）'
+  'Ctrl+C 退出，不会开始重装'
+)
+prev=$(grep -Fn '主机名确认通过' "$work/last.out" | head -n 1 | cut -d: -f1)
+[[ -n "$prev" ]] || fail 'hostname not confirmed before the password box'
+for line in "${password_box[@]}"; do
+  n=$(awk -v s="$line" -v p="$prev" 'NR > p && index($0, s) {print NR; exit}' "$work/last.out")
+  [[ -n "$n" ]] || fail "password box line missing or out of order: $line"
+  prev=$n
+done
+# The summary still shows the password as before, and the password box renders it the same way.
+[[ "$(grep -c 'root 密码：FixturePassword12345' "$work/last.out")" == 2 ]] || fail 'password not shown in both the summary and the password box'
+[[ "$(grep -cF 'ui_box_line "root 密码：$REINSTALL_ROOT_PASS" "root 密码：${C_BOLD}${C_YELLOW}${REINSTALL_ROOT_PASS}${C_RESET}"' "$repo/debian-init.sh")" == 3 ]] ||
+  fail 'password box does not render the password like the summary and ready boxes'
+# At 72 columns every password box line stays whole: the box lines are exactly these, in order.
+t_password_box_72() {
+  use_host
+  UI_WIDTH=72
+  REPLIES=('2345')
+  paste_fakes
+  reinstall_confirm_password
+}
+expect_ok 'password box at 72 columns' t_password_box_72
+[[ "$(box_text "$work/last.out" | grep -Fx -A 4 '请现在保存 root 密码' | grep -v '请现在保存' | head -n 4)" == "$(printf '%s\n' "${password_box[@]:1}")" ]] ||
+  fail "password box wraps at 72 columns: $(cat "$work/last.out")"
+t_password_case() {
+  use_host
+  REINSTALL_ROOT_PASS='FixturePasswordAbCd'
+  REPLIES=('vps-test' 'abcd' 'ABCD' 'AbCd')
+  paste_fakes
+  reinstall_generate_password() { :; }
+  reinstall_confirm
+  (( REPLY_I == 4 )) || fail "password case asked $REPLY_I times"
+}
+expect_ok 'password: tail is case-sensitive' t_password_case
+[[ "$(grep -c '与密码最后 4 位不一致' "$work/last.out")" == 2 ]] || fail 'case-different tail accepted'
+
+# ---- key selection --------------------------------------------------------------
+fp_of() { ssh-keygen -l -f - <<<"$1"; }
+fp_field() { local f=${1#* }; printf '%s' "${f%% *}"; }
+second_fp=$(fp_of "$second_pub")
+pub_sha=$(fp_field "$pub_fp")
+# t_select <session fp> <pasted index> <key line>... -- <reply>...: run reinstall_select_keys on
+# those keys, then print the arrays and the summary and write the new authorized_keys.
+t_select() {
+  local line
+  use_host
+  UI_WIDTH=200 # Keep each box line whole for grep.
+  FAKE_SESSION_FP=$1
+  REINSTALL_KEYS=() REINSTALL_KEY_FPS=() REINSTALL_KEY_HAS_OPTS=() REINSTALL_KEYS_DISCARDED=0
+  REINSTALL_KEY_PASTED_INDEX=$2
+  shift 2
+  while [[ "$1" != -- ]]; do
+    REINSTALL_KEYS+=("$1") REINSTALL_KEY_FPS+=("$(fp_of "$1")")
+    if [[ -n "$(reinstall_key_options "$1")" ]]; then REINSTALL_KEY_HAS_OPTS+=(true); else REINSTALL_KEY_HAS_OPTS+=(false); fi
+    shift
+  done
+  shift
+  REPLIES=("$@")
+  paste_fakes
+  reinstall_select_keys
+  (( REPLY_I == ${#REPLIES[@]} )) || fail "only $REPLY_I of ${#REPLIES[@]} replies used"
+  printf 'keys=%s pasted=%s deselected=%s opts=%s session=%s\n' "${#REINSTALL_KEYS[@]}" "$REINSTALL_KEY_PASTED_INDEX" \
+    "$REINSTALL_KEYS_DESELECTED" "$(reinstall_join "${REINSTALL_KEY_HAS_OPTS[@]}")" "$REINSTALL_SESSION_FP"
+  for line in "${REINSTALL_KEYS[@]}"; do printf 'line=%s\n' "$line"; done
+  reinstall_print_summary
+  reinstall_write_authorized_keys "$work/select.written"
+}
+unknown_line='无法确定当前会话使用的钥匙：为防止被锁在新系统外，全部 2 把公钥都会带到新系统'
+
+expect_ok 'keys: a single key is not asked' t_select "$pub_sha" -1 "$pub" --
+grep -Fxq "keys=1 pasted=-1 deselected=0 opts=false session=$pub_sha" "$work/last.out" || fail 'single key state'
+if grep -Fq '无法确定当前会话' "$work/last.out" || grep -Fq '现有公钥' "$work/last.out"; then fail 'single key: list or log shown'; fi
+grep -Fq "[1] $pub_fp" "$work/last.out" || fail 'single key: summary numbering'
+
+expect_ok 'keys: unknown session key keeps all' t_select '' -1 "$pub" "$second_pub" --
+grep -Fxq "[INFO] $unknown_line" "$work/last.out" || fail 'unknown session: log line'
+grep -Fxq 'keys=2 pasted=-1 deselected=0 opts=false false session=' "$work/last.out" || fail 'unknown session state'
+if grep -Fq '现有公钥' "$work/last.out"; then fail 'unknown session: list shown'; fi
+expect_ok 'keys: session key not in the list keeps all' t_select 'SHA256:notInTheList' -1 "$pub" "$second_pub" --
+grep -Fxq "[INFO] $unknown_line" "$work/last.out" || fail 'session key not listed: log line'
+# The session key only matches a line that cannot log in to the new system: keep everything.
+expect_ok 'keys: session key only on a restricted line keeps all' t_select "$pub_sha" -1 "$second_pub" "restrict $pub" --
+grep -Fxq "[INFO] $unknown_line" "$work/last.out" || fail 'restricted session key: log line'
+grep -Fxq 'keys=2 pasted=-1 deselected=0 opts=false true session='"$pub_sha" "$work/last.out" || fail 'restricted session key state'
+# Any option on the only session line (expiry-time= here) is enough to keep everything: options
+# are not judged one by one.
+expect_ok 'keys: session key only with expiry-time= keeps all' t_select "$pub_sha" -1 "expiry-time=\"20990101\" $pub" "$second_pub" --
+grep -Fxq "[INFO] $unknown_line" "$work/last.out" || fail 'expiry-time session key: log line'
+grep -Fxq 'keys=2 pasted=-1 deselected=0 opts=true false session='"$pub_sha" "$work/last.out" || fail 'expiry-time session key state'
+if grep -Fq '现有公钥' "$work/last.out"; then fail 'expiry-time session key: list shown'; fi
+[[ ! -s "$work/paste.prompts" ]] || fail 'expiry-time session key: asked'
+# A from= line plus a plain line of the same key: asked, and both lines stay.
+expect_ok 'keys: session key with from= and a plain copy is asked' t_select "$pub_sha" -1 "from=\"198.51.100.0/24\" $pub" "$second_pub" "$pub" -- '1' '3' '2'
+[[ "$(awk '/现有公钥/ {b=1} /重装摘要/ {b=0} b && /（当前会话，不能去掉）/ {c++} END {print c+0}' "$work/last.out")" == 2 ]] || fail 'from= case: session marker count'
+grep -Fxq '[WARN] 第 1 把是当前会话使用的钥匙，不能去掉。' "$work/last.out" || fail 'from= copy of the session key removable'
+grep -Fxq '[WARN] 第 3 把是当前会话使用的钥匙，不能去掉。' "$work/last.out" || fail 'plain copy of the session key removable'
+[[ "$(cat "$work/select.written")" == "from=\"198.51.100.0/24\" $pub"$'\n'"$pub" ]] || fail 'from= case: written authorized_keys'
+# The usual case: the session key on a plain line is asked.
+expect_ok 'keys: plain session key is asked' t_select "$pub_sha" -1 "$pub" "$second_pub" -- ''
+grep -Fq '现有公钥' "$work/last.out" || fail 'plain session key: list not shown'
+[[ "$(cat "$work/paste.prompts")" == "$keys_prompt" ]] || fail 'plain session key: not asked once'
+if grep -Fq '无法确定当前会话' "$work/last.out"; then fail 'plain session key: unknown log shown'; fi
+
+# The real audit_session_key with ps, journalctl and SSH_CONNECTION replaced: asked only when an
+# sshd / sshd-session ancestor logged exactly one key for this connection.
+second_sha=$(fp_field "$second_fp")
+t_session() {
+  local scenario=$1
+  shift
+  eval "$(sed -n '/^audit_session_key() {/,/^}/p' "$work/installer")"
+  SSH_CONNECTION='192.0.2.7 50000 203.0.113.10 22'
+  declare -gA FAKE_PS_COMM=([$PPID]=bash [4242]=sshd [4241]=sshd) FAKE_PS_PPID=([$PPID]=4242 [4242]=1 [4241]=1)
+  case "$scenario" in
+    sshd-session) FAKE_PS_COMM[4242]=sshd-session FAKE_PS_PPID[4242]=4241 ;;
+    no-sshd) FAKE_PS_COMM[4242]=bash ;;
+    gone) unset 'FAKE_PS_COMM[4242]' 'FAKE_PS_PPID[4242]' ;;
+  esac
+  ps() {
+    [[ "$1" == -o && "$3" == -p ]] || return 1
+    [[ -n "${FAKE_PS_COMM[$4]+x}" ]] || return 1
+    case "$2" in
+      comm=) printf '%s\n' "${FAKE_PS_COMM[$4]}" ;;
+      ppid=) printf ' %s\n' "${FAKE_PS_PPID[$4]}" ;;
+      lstart=) printf 'Mon Nov 30 10:00:00 2026\n' ;;
+      *) return 1 ;;
+    esac
+  }
+  journalctl() {
+    [[ "$scenario" != journal-fail ]] || return 1
+    [[ "${*: -1}" == _PID=4242 ]] || return 0
+    printf 'Accepted publickey for root from 192.0.2.7 port 50000 ssh2: ED25519 %s\n' "$pub_sha"
+    printf 'Accepted publickey for root from 192.0.2.8 port 50000 ssh2: ED25519 %s\n' "$second_sha"
+    if [[ "$scenario" == many ]]; then printf 'Accepted publickey for root from 192.0.2.7 port 50000 ssh2: ED25519 %s\n' "$second_sha"; fi
+  }
+  t_select '' "$@"
+}
+for scenario in sshd sshd-session; do
+  expect_ok "keys: real session lookup ($scenario) is asked" t_session "$scenario" -1 "$pub" "$second_pub" -- '1' '2'
+  grep -Fxq "keys=1 pasted=-1 deselected=1 opts=false session=$pub_sha" "$work/last.out" || fail "$scenario: state"
+  grep -Fxq '[WARN] 第 1 把是当前会话使用的钥匙，不能去掉。' "$work/last.out" || fail "$scenario: session key removable"
+done
+for scenario in no-sshd gone journal-fail many; do
+  expect_ok "keys: real session lookup ($scenario) keeps all" t_session "$scenario" -1 "$pub" "$second_pub" --
+  grep -Fxq "[INFO] $unknown_line" "$work/last.out" || fail "$scenario: log line"
+  grep -Fxq 'keys=2 pasted=-1 deselected=0 opts=false false session=' "$work/last.out" || fail "$scenario: state"
+  [[ ! -s "$work/paste.prompts" ]] || fail "$scenario: asked"
+done
+
+# Invalid answers and the session key are refused and asked again; then two keys are left out.
+expect_ok 'keys: refusals, then two keys left out' t_select "$pub_sha" -1 "$pub" "$second_pub" "restrict $paste_pub" -- \
+  '1' '3 1' '4' '0' '2 2' 'a' '2,3' '-1' '2 3'
+for line in \
+  '[1] '"$pub_fp"'（当前会话，不能去掉）' \
+  '[2] '"$second_fp" \
+  '[3] '"$paste_fp"'（带限制选项）'; do
+  awk -v s="$line" '/现有公钥/ {b=1} b && index($0, s) {f=1} END {exit !f}' "$work/last.out" || fail "key list line: $line"
+done
+[[ "$(grep -Fxc '[WARN] 第 1 把是当前会话使用的钥匙，不能去掉。' "$work/last.out")" == 2 ]] || fail 'session key removal not refused twice'
+[[ "$(grep -Fxc '[WARN] 请输入 1～3 之间的编号，用空格分隔、不要重复；直接回车 = 全部保留。' "$work/last.out")" == 6 ]] || fail 'invalid answers not refused'
+[[ "$(grep -Fxc -- "$keys_prompt" "$work/paste.prompts")" == 9 ]] || fail 'key prompt count'
+grep -Fxq "keys=1 pasted=-1 deselected=2 opts=false session=$pub_sha" "$work/last.out" || fail 'state after leaving two keys out'
+grep -Fxq '[INFO] 已按你的选择去掉 2 把公钥，带到新系统 1 把' "$work/last.out" || fail 'deselect log'
+grep -Fq 'SSH 端口 22；公钥 1 把（丢弃 0 行）（按你的选择去掉 2 把）' "$work/last.out" || fail 'summary key count with the deselected note'
+awk -v s="[1] $pub_fp" '/重装摘要/ {b=1} b && index($0, s) {f=1} END {exit !f}' "$work/last.out" || fail 'summary numbering after the selection'
+if awk '/重装摘要/ {b=1} b && /\[2\]/ {f=1} END {exit !f}' "$work/last.out"; then fail 'summary still lists a removed key'; fi
+[[ "$(cat "$work/select.written")" == "$pub" ]] || fail "written authorized_keys: $(cat "$work/select.written")"
+
+expect_ok 'keys: Enter keeps all' t_select "$pub_sha" -1 "$pub" "$second_pub" "restrict $paste_pub" -- ''
+grep -Fxq "keys=3 pasted=-1 deselected=0 opts=false false true session=$pub_sha" "$work/last.out" || fail 'Enter state'
+grep -Fq 'SSH 端口 22；公钥 3 把（丢弃 0 行）' "$work/last.out" || fail 'Enter summary count'
+if grep -Fq '按你的选择去掉' "$work/last.out"; then fail 'Enter: deselected note shown'; fi
+for n in 1 2 3; do
+  [[ "$(awk -v s="  [$n] " '/重装摘要/ {b=1} b && index($0, s) {c++} END {print c+0}' "$work/last.out")" == 1 ]] || fail "Enter: summary number [$n]"
+done
+[[ "$(cat "$work/select.written")" == "$pub"$'\n'"$second_pub"$'\n'"restrict $paste_pub" ]] || fail 'Enter: written authorized_keys'
+
+# The pasted key: removed -> no pasted key; kept after a removed key -> index moves down.
+expect_ok 'keys: removing the pasted key' t_select "$pub_sha" 0 "$second_pub" "$pub" "restrict $paste_pub" -- '1'
+grep -Fxq "keys=2 pasted=-1 deselected=1 opts=false true session=$pub_sha" "$work/last.out" || fail 'pasted key removed: state'
+awk '/重装摘要/ {b=1} b && /（当场粘贴）/ {f=1} END {exit f}' "$work/last.out" || fail 'removed pasted key still marked in the summary'
+awk -v s="[1] ${second_fp}（当场粘贴）" '/现有公钥/ {b=1} /重装摘要/ {b=0} b && index($0, s) {f=1} END {exit !f}' "$work/last.out" || fail 'pasted marker in the key list'
+expect_ok 'keys: pasted index follows a removal' t_select "$pub_sha" 2 "$pub" "$second_pub" "$paste_pub" -- '2'
+grep -Fxq "keys=2 pasted=1 deselected=1 opts=false false session=$pub_sha" "$work/last.out" || fail 'pasted index not moved'
+awk -v s="[2] ${paste_fp}（当场粘贴）" '/重装摘要/ {b=1} b && index($0, s) {f=1} END {exit !f}' "$work/last.out" || fail 'summary pasted marker after the move'
+[[ "$(cat "$work/select.written")" == "$pub"$'\n'"$paste_pub" ]] || fail 'pasted index case: written authorized_keys'
+# The pasted key first, a later line removed: its index stays.
+expect_ok 'keys: pasted index before a removal stays' t_select "$pub_sha" 0 "$paste_pub" "$pub" "$second_pub" -- '3'
+grep -Fxq "keys=2 pasted=0 deselected=1 opts=false false session=$pub_sha" "$work/last.out" || fail 'pasted index moved by a later removal'
+awk -v s="[1] ${paste_fp}（当场粘贴）" '/重装摘要/ {b=1} b && index($0, s) {f=1} END {exit !f}' "$work/last.out" || fail 'summary pasted marker before a removal'
+[[ "$(cat "$work/select.written")" == "$paste_pub"$'\n'"$pub" ]] || fail 'pasted first case: written authorized_keys'
+# Full-width comma and full-width space are not separators: asked again.
+expect_ok 'keys: full-width separators asked again' t_select "$pub_sha" -1 "$pub" "$second_pub" "$paste_pub" -- '2，3' '2　3' '2 3'
+[[ "$(grep -Fxc '[WARN] 请输入 1～3 之间的编号，用空格分隔、不要重复；直接回车 = 全部保留。' "$work/last.out")" == 2 ]] || fail 'full-width separators not refused'
+grep -Fxq "keys=1 pasted=-1 deselected=2 opts=false session=$pub_sha" "$work/last.out" || fail 'state after full-width separators'
+
+# Every line with the session key's fingerprint stays, restricted copies included.
+expect_ok 'keys: every line of the session key is protected' t_select "$pub_sha" -1 "$pub" "$second_pub" "command=\"/bin/false\" $pub" -- '3' '2'
+[[ "$(grep -c '（当前会话，不能去掉）' "$work/last.out")" == 2 ]] || fail 'session marker count'
+grep -Fxq '[WARN] 第 3 把是当前会话使用的钥匙，不能去掉。' "$work/last.out" || fail 'restricted copy of the session key removable'
+[[ "$(cat "$work/select.written")" == "$pub"$'\n'"command=\"/bin/false\" $pub" ]] || fail 'session copies: written authorized_keys'
+
+# From a real authorized_keys file: the file on this machine is never touched.
+printf '%s\n' "$second_pub" "$pub" "restrict $paste_pub" >"$work/ak-select"
+cp -- "$work/ak-select" "$work/ak-select.before"
+t_select_file() {
+  use_host
+  UI_WIDTH=200
+  FAKE_SESSION_FP=$pub_sha
+  REINSTALL_AUTHORIZED_KEYS="$work/ak-select"
+  reinstall_check_keys
+  REPLIES=('1 3')
+  paste_fakes
+  reinstall_select_keys
+  reinstall_write_authorized_keys "$work/select.written"
+}
+expect_ok 'keys: selection from the authorized_keys file' t_select_file
+cmp -s -- "$work/ak-select" "$work/ak-select.before" || fail 'key selection changed the authorized_keys on this machine'
+[[ "$(cat "$work/select.written")" == "$pub" ]] || fail "file selection: written $(cat "$work/select.written")"
+
+# In reinstall_confirm the selection comes before the summary, then the hostname and the password.
+t_confirm_keys() {
+  FAKE_SESSION_FP=$pub_sha
+  use_host
+  UI_WIDTH=200
+  REINSTALL_KEYS=("$pub" "$second_pub") REINSTALL_KEY_FPS=("$pub_fp" "$second_fp") REINSTALL_KEY_HAS_OPTS=(false false)
+  REPLIES=('2' 'vps-test' '2345')
+  paste_fakes
+  reinstall_generate_password() { :; }
+  reinstall_confirm
+  (( REPLY_I == 3 )) || fail "confirm with keys asked $REPLY_I times"
+}
+expect_ok 'confirm: key selection, summary, hostname, password' t_confirm_keys
+[[ "$(cat "$work/paste.prompts")" == "$keys_prompt"$'\n'"$hostname_prompt"$'\n'"$pass_prompt" ]] || fail "confirm prompt order: $(cat "$work/paste.prompts")"
+awk '/现有公钥/ {k=NR} /已按你的选择去掉 1 把公钥/ {l=NR} /重装摘要/ {s=NR} /主机名确认通过/ {h=NR} /请现在保存 root 密码/ {p=NR} END {exit !(k && l && s && h && p && k < l && l < s && s < h && h < p)}' "$work/last.out" ||
+  fail 'confirm output order'
+grep -Fq 'SSH 端口 22；公钥 1 把（丢弃 0 行）（按你的选择去掉 1 把）' "$work/last.out" || fail 'confirm summary after the selection'
 
 t_ready() {
   use_host
@@ -1743,22 +2225,33 @@ t_empty_release() {
 expect_die 'empty Release.verified' 'gpgv 没有输出已验证的 Release 正文' t_empty_release
 [[ ! -e "$work/empty-release/boot/404-reinstall.tmp" ]] || fail 'empty Release failure did not clean up'
 
-# Hostname mismatch cancels with exit 0 before anything is installed or downloaded.
+# Hostname mismatches and a wrong password tail only ask again; when the terminal then goes away
+# (EOF, as after Ctrl+C) nothing has been installed, downloaded or written under /boot.
 t_hostname_mismatch() {
   use_paths "$work/mismatch"
   use_host
   install_download_fakes
   REINSTALL_NEED_GPGV=true
   reinstall_generate_password() { :; }
-  read_tty() { printf -v "$2" '%s' 'not-this-host'; }
-  apt_get() { fail 'apt_get ran after a hostname mismatch'; }
+  REPLY_I=0
+  read_tty() {
+    REPLY_I=$((REPLY_I + 1))
+    case "$REPLY_I" in
+      1) printf -v "$2" '%s' 'not-this-host' ;;
+      2) printf -v "$2" '%s' 'vps-test' ;;
+      3) printf -v "$2" '%s' '0000' ;;
+      *) die '读取交互输入失败。' ;;
+    esac
+  }
+  apt_get() { fail 'apt_get ran before the confirmation finished'; }
   run_reinstall
-  fail 'run continued after a hostname mismatch'
 }
 rm -f "$fix/curl.log"
-expect_ok 'hostname mismatch cancels with exit 0' t_hostname_mismatch
-grep -Fq '已取消，未做任何修改' "$work/last.out" || fail 'cancel message'
-[[ ! -e "$fix/curl.log" ]] || fail 'download started after a hostname mismatch'
+expect_die 'confirmation interrupted after mismatches changes nothing' '读取交互输入失败。' t_hostname_mismatch
+grep -Fq '与主机名 vps-test 不一致（区分大小写）' "$work/last.out" || fail 'mismatch warning'
+grep -Fq '与密码最后 4 位不一致' "$work/last.out" || fail 'password tail warning'
+if grep -Fq '已取消，未做任何修改' "$work/last.out"; then fail 'old cancel message'; fi
+[[ ! -e "$fix/curl.log" ]] || fail 'download started before the confirmation finished'
 [[ "$(cd "$work/mismatch/boot" && find . -mindepth 1 | sort | tr '\n' ' ')" == './grub ' ]] || fail "mismatch changed /boot: $(cd "$work/mismatch/boot" && find . -mindepth 1)"
 
 # GRUB mocks for the paths that write the one-shot entry.
@@ -1776,10 +2269,18 @@ t_no_reboot() {
   printf '# user entry\n' >"$REINSTALL_CUSTOM_CFG"
   printf 'saved_entry=0\n' >"$FAKE_GRUBENV"
   REINSTALL_TEST_MODE='no-reboot'
-  reinstall_confirm() { :; }
+  # no-reboot asks for the hostname and the password's last 4 characters as well.
+  reinstall_generate_password() { :; }
+  REPLIES=('vps-test' '2345')
+  paste_fakes
   reboot() { fail 'no-reboot mode rebooted'; }
   sleep() { fail 'no-reboot mode counted down'; }
   run_reinstall
+  [[ "$(cat "$work/paste.prompts")" == "$hostname_prompt"$'\n'"$pass_prompt" ]] || fail "no-reboot prompts: $(cat "$work/paste.prompts")"
+  # The password itself is written nowhere (the preseed only carries its hash).
+  if grep -rqF -- "$REINSTALL_ROOT_PASS" "$work/noreboot"; then fail 'root password written to a file'; fi
+  gzip -dc "$REINSTALL_BOOT_DIR/initrd.gz" >"$work/noreboot-initrd"
+  if grep -aqF -- "$REINSTALL_ROOT_PASS" "$work/noreboot-initrd"; then fail 'root password in the overlay'; fi
   [[ "$REINSTALL_ARMED" == false ]] || fail 'no-reboot stayed armed'
   [[ -s "$REINSTALL_BOOT_DIR/linux" && -s "$REINSTALL_BOOT_DIR/initrd.gz" ]] || fail 'no-reboot removed the installer files'
   grep -Fq '# user entry' "$REINSTALL_CUSTOM_CFG" || fail 'user custom.cfg content lost'
