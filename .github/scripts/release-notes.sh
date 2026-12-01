@@ -18,4 +18,4 @@ bash "$here/readme-commands.sh" "$readme" | while IFS=$'\t' read -r lang command
 # shellcheck disable=SC2016 # The backticks are literal Markdown fences.
   printf '```%s\n%s\n```\n\n' "$lang" "$pinned"
 done
-printf '%s\n' 'Files: debian-init.sh, alpine-init.sh, gg-status, SHA256SUMS (sha256sum format).'
+printf '%s\n' 'Files: debian-init.sh, alpine-init.sh, SHA256SUMS (sha256sum format).'

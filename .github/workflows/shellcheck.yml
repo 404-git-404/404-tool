@@ -96,14 +96,12 @@ jobs:
             tests/ci-workflow-test.sh; do
             test -x "$executable_script"
           done
-          for script in yt-region gg-status alpine-init.sh; do
-            test -s "$script"
-            if grep -q $'\r' "$script"; then
-              echo "$script contains CRLF." >&2
-              exit 1
-            fi
-            sh -n "$script"
-          done
+          test -s alpine-init.sh
+          if grep -q $'\r' alpine-init.sh; then
+            echo 'alpine-init.sh contains CRLF.' >&2
+            exit 1
+          fi
+          sh -n alpine-init.sh
 
       - name: Extract and check embedded tools
         run: |
@@ -142,8 +140,10 @@ jobs:
       - name: Check README and entry points
         run: |
           test "$(head -n 1 README.md)" = '```bash'
-          test "$(bash .github/scripts/readme-commands.sh README.md | wc -l)" -eq 3
+          test "$(bash .github/scripts/readme-commands.sh README.md | wc -l)" -eq 2
           if grep -n 'raw.githubusercontent.com' README.md; then exit 1; fi
+          test ! -e yt-region
+          test ! -e gg-status
           test ! -e 404notfound.sh
           test ! -e node-config-wizard.sh
           test ! -e scripts/update-smartdns.sh
@@ -287,4 +287,4 @@ jobs:
             .github/scripts/readme-commands.sh \
             .github/scripts/release-notes.sh \
             /tmp/update-cloudflare-ufw
-          shellcheck -s sh yt-region gg-status alpine-init.sh
+          shellcheck -s sh alpine-init.sh

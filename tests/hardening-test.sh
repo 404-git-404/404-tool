@@ -53,7 +53,8 @@ if [[ ${1:-} == --exim4-package-manager ]]; then
   exit 0
 fi
 sed -e "s|^readonly AUDIT_ROOT=.*|readonly AUDIT_ROOT='$root'|" \
-  -e "s|^readonly TRUSTED_KEYS_STATE=.*|readonly TRUSTED_KEYS_STATE='$work/trusted'|" \
+  -e "s|^readonly TRUSTED_KEYS_STATE=.*|readonly TRUSTED_KEYS_STATE='$work/trusted/keys'|" \
+  -e "s|^readonly LEGACY_TRUSTED_KEYS_STATE=.*|readonly LEGACY_TRUSTED_KEYS_STATE='$work/legacy/keys'|" \
   -e "s|^readonly AUTHORIZED_KEYS=.*|readonly AUTHORIZED_KEYS='$root/root/.ssh/authorized_keys'|" \
   -e "s|^readonly SECURITY_APT_CONF=.*|readonly SECURITY_APT_CONF='$root/etc/apt/apt.conf.d/zzzz-404-security'|" \
   -e "s|^readonly SINGBOX_DROPIN_DIR=.*|readonly SINGBOX_DROPIN_DIR='$root/etc/systemd/system/sing-box.service.d'|" \
@@ -75,7 +76,7 @@ errexit_probe() { echo 'errexit probe'; false; echo 'unexpected continuation'; }
 expect_bash_failure 'errexit probe' errexit_probe
 
 # Actual menu, including an invalid choice and exit 0.
-for mapping in 1:quick 2:custom 3:smartdns 4:singbox 5:fail2ban 6:update 7:cleanup 8:hardening 9:reinstall; do
+for mapping in 1:quick 2:custom 3:smartdns 4:singbox 5:fail2ban 6:update 7:cleanup 8:hardening 9:reinstall 10:google-region; do
   INSTALL_MODE=''
   read_tty() { printf -v "$2" '%s' "${mapping%%:*}"; }
   select_install_mode
@@ -85,7 +86,7 @@ grep -Fq '0. 退出' "$work/tty"
 grep -Fq '9. 重装为官方 Debian 13（会清空整机）' "$work/tty" || fail 'menu lacks option 9'
 (
   INSTALL_MODE='' replies=0
-  read_tty() { replies=$((replies + 1)); if (( replies == 1 )); then printf -v "$2" 10; else printf -v "$2" 3; fi; }
+  read_tty() { replies=$((replies + 1)); if (( replies == 1 )); then printf -v "$2" 11; else printf -v "$2" 3; fi; }
   select_install_mode
   [[ "$INSTALL_MODE" == smartdns && "$replies" == 2 ]]
 )
@@ -120,10 +121,13 @@ grep -Fq '^sing-box$' <<<"$config"
 grep -Fq '^smartdns$' <<<"$config"
 grep -Fxq 'Unattended-Upgrade::Mail "";' <<<"$config"
 grep -Fxq 'Unattended-Upgrade::Automatic-Reboot "false";' <<<"$config"
+grep -Fxq '// Managed by 404-tool. Preserve dpkg holds and exclude external packages.' "$SECURITY_APT_CONF"
 cp "$SECURITY_APT_CONF" "$work/expected-policy"
+sed 's|^// Managed by 404-tool\.|// Managed by 404-vps-tools.|' "$work/expected-policy" >"$SECURITY_APT_CONF"
+cp "$SECURITY_APT_CONF" "$work/legacy-policy"
 configure_security_updates
 cmp "$SECURITY_APT_CONF" "$work/expected-policy"
-cmp "$BACKUP_DIR/files$SECURITY_APT_CONF" "$work/expected-policy"
+cmp "$BACKUP_DIR/files$SECURITY_APT_CONF" "$work/legacy-policy"
 AUTO_SECURITY=false
 : >"$trace"
 configure_security_updates
@@ -200,6 +204,50 @@ REUSE_PUBLIC_KEY=true REUSED_KEY_FINGERPRINTS="$current_fp"$'\n'"$other_fp"
 record_trusted_keys
 grep -Fxq "$file"$'\t'"$other_fp" "$TRUSTED_KEYS_STATE"
 REUSE_PUBLIC_KEY=false
+
+# Audit trusts the new state when available. Migration retains unrelated accounts and backs up the old file.
+cp "$file" "$work/keys-after-delete"
+cp "$TRUSTED_KEYS_STATE" "$work/state-before-migration"
+check_trusted_keys_migration() {
+  local -a AUDIT_FINDINGS=()
+  local AUDIT_SESSION_KEY=$current_fp foreign_key other_account
+  printf '%s\n%s\n' "$current" "$other" >"$file"
+  foreign_key=$file$'\t'$other_fp
+  other_account="$root/home/person/.ssh/authorized_keys"
+
+  printf '%s\t%s\n' "$file" "$current_fp" >"$TRUSTED_KEYS_STATE"
+  AUDIT_FINDINGS=()
+  audit_keys
+  grep -Fq "$foreign_key" <<<"${AUDIT_FINDINGS[*]}" || fail 'audit did not read new ownership records'
+
+  mkdir -p "${LEGACY_TRUSTED_KEYS_STATE%/*}"
+  printf '%s\t%s\n' "$file" "$other_fp" "$other_account" "$last_fp" >"$LEGACY_TRUSTED_KEYS_STATE"
+  chmod 0600 "$LEGACY_TRUSTED_KEYS_STATE"
+  AUDIT_FINDINGS=()
+  audit_keys
+  grep -Fq "$foreign_key" <<<"${AUDIT_FINDINGS[*]}" || fail 'old state overrode the new ownership records'
+
+  rm -- "$TRUSTED_KEYS_STATE"
+  AUDIT_FINDINGS=()
+  audit_keys
+  if grep -Fq "$foreign_key" <<<"${AUDIT_FINDINGS[*]}"; then fail 'audit did not use old ownership records'; fi
+  record_trusted_keys
+  grep -Fxq "$file"$'\t'"$current_fp" "$TRUSTED_KEYS_STATE"
+  grep -Fxq "$other_account"$'\t'"$last_fp" "$TRUSTED_KEYS_STATE"
+  grep -Fxq "$file"$'\t'"$other_fp" "$BACKUP_DIR/files$LEGACY_TRUSTED_KEYS_STATE"
+  [[ ! -e "${LEGACY_TRUSTED_KEYS_STATE%/*}" ]] || fail 'empty legacy state directory was not removed'
+
+  mkdir -p "${LEGACY_TRUSTED_KEYS_STATE%/*}"
+  touch "${LEGACY_TRUSTED_KEYS_STATE%/*}/keep"
+  printf '%s\t%s\n' "$other_account" "$other_fp" >"$LEGACY_TRUSTED_KEYS_STATE"
+  record_trusted_keys
+  grep -Fxq "$other_account"$'\t'"$last_fp" "$TRUSTED_KEYS_STATE"
+  [[ ! -e "$LEGACY_TRUSTED_KEYS_STATE" && -f "${LEGACY_TRUSTED_KEYS_STATE%/*}/keep" ]] ||
+    fail 'migration did not remove only the legacy file from the nonempty directory'
+}
+check_trusted_keys_migration
+cp "$work/keys-after-delete" "$file"
+cp "$work/state-before-migration" "$TRUSTED_KEYS_STATE"
 
 # R4 cloud-init network classification: regular files under /etc decide; DHCP, SLAAC and
 # static addresses all pass; /run-only configs and per-boot regeneration are skipped.

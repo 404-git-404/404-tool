@@ -30,7 +30,8 @@ readonly -a IPV4_POLICY_FILES=("$IPV4_POLICY_HELPER" "$IPV4_POLICY_SERVICE" "$IP
 readonly TCP_SYSCTL='/etc/sysctl.d/99-vps-init-tcp.conf'
 readonly PRINTK_SYSCTL='/etc/sysctl.d/99-vps-init-printk.conf'
 readonly BBR_MODULES='/etc/modules-load.d/vps-init-bbr.conf'
-readonly TRUSTED_KEYS_STATE='/var/lib/404-vps-tools/trusted-key-fingerprints'
+readonly TRUSTED_KEYS_STATE='/var/lib/404-tool/trusted-key-fingerprints'
+readonly LEGACY_TRUSTED_KEYS_STATE='/var/lib/404-vps-tools/trusted-key-fingerprints'
 readonly LEGACY_NETWORK_STACK_STATE='/var/lib/404-vps-tools/network-stack'
 readonly SECURITY_APT_CONF='/etc/apt/apt.conf.d/zzzz-404-security'
 AUTO_SECURITY=true
@@ -54,7 +55,7 @@ readonly SINGBOX_DROPIN='/etc/systemd/system/sing-box.service.d/10-vps-init-conf
 readonly SINGBOX_MANAGED_MARKER='/var/lib/vps-init/sing-box-managed'
 readonly POLICY_RC_D='/usr/sbin/policy-rc.d'
 readonly POLICY_RC_D_BACKUP='/usr/sbin/policy-rc.d.404-vps-backup'
-readonly POLICY_RC_D_MARK='# 404-vps-tools: temporary sing-box service restart block'
+readonly POLICY_RC_D_MARK='# 404-tool: temporary sing-box service restart block'
 readonly CF_TOOL='/usr/local/sbin/vps-init-cloudflare-8443'
 readonly CF_SERVICE='/etc/systemd/system/vps-init-cloudflare-8443.service'
 readonly CF_TIMER='/etc/systemd/system/vps-init-cloudflare-8443.timer'
@@ -2013,7 +2014,7 @@ write_ipv6_restore_policy() {
   # Debian 13 ships its sysctl defaults under /usr/lib; /etc/sysctl.d may not exist yet.
   ensure_dir "${NETWORK_SYSCTL%/*}"
   cat >"$NETWORK_SYSCTL" <<EOF
-# Managed by vps-init.sh
+# Managed by 404-tool
 $AUTO_RESTORE_MARK
 net.ipv6.conf.all.disable_ipv6 = 0
 net.ipv6.conf.default.disable_ipv6 = 0
@@ -2135,7 +2136,7 @@ ipv6_report_lines() {
 managed_ipv6_policy() {
   [[ -f "$1" && ! -L "$1" ]] || return 1
   awk '
-    NR == 1 && /^# Managed by (vps-init\.sh|404-vps-tools|404notfound)/ { managed=1 }
+    NR == 1 && /^# Managed by (404-tool|404-vps-tools|vps-init\.sh|404notfound)/ { managed=1 }
     /^[[:space:]]*($|#)/ { next }
     /^[[:space:]]*net\.ipv6\.conf\.(all|default|lo)\.disable_ipv6[[:space:]]*=[[:space:]]*[01][[:space:]]*$/ { next }
     { invalid=1 }
@@ -2145,12 +2146,12 @@ managed_ipv6_policy() {
 
 legacy_ipv6_unit_managed() {
   [[ -f "$LEGACY_NETWORK_UNIT" && ! -L "$LEGACY_NETWORK_UNIT" ]] &&
-    grep -Eq '^Description=Apply (404-vps-tools|404notfound) IPv4-only network stack$' "$LEGACY_NETWORK_UNIT"
+    grep -Eq '^Description=Apply (404-tool|404-vps-tools|404notfound) IPv4-only network stack$' "$LEGACY_NETWORK_UNIT"
 }
 
 managed_ipv4_policy_file() {
   [[ -f "$1" && ! -L "$1" ]] &&
-    grep -Fxq '# Managed by vps-init.sh: IPv4-only policy' "$1"
+    grep -Eq '^# Managed by (404-tool|404-vps-tools|vps-init\.sh): IPv4-only policy$' "$1"
 }
 
 install_ipv4_policy() {
@@ -2162,7 +2163,7 @@ install_ipv4_policy() {
   staged=$(mktemp -d "$TMP_DIR/ipv4-policy.XXXXXXXX")
   cat >"$staged/helper" <<'IPV4_HELPER'
 #!/bin/bash
-# Managed by vps-init.sh: IPv4-only policy
+# Managed by 404-tool: IPv4-only policy
 set -Eeuo pipefail
 export LC_ALL=C
 
@@ -2257,7 +2258,7 @@ done
 exit "$status"
 IPV4_HELPER
   cat >"$staged/service" <<EOF
-# Managed by vps-init.sh: IPv4-only policy
+# Managed by 404-tool: IPv4-only policy
 [Unit]
 Description=Enforce IPv4-only on network interfaces
 After=systemd-sysctl.service network.target networking.service systemd-networkd.service NetworkManager.service
@@ -2270,7 +2271,7 @@ TimeoutStartSec=10s
 ExecStart=$IPV4_POLICY_HELPER
 EOF
   cat >"$staged/timer" <<'EOF'
-# Managed by vps-init.sh: IPv4-only policy
+# Managed by 404-tool: IPv4-only policy
 [Unit]
 Description=Reapply IPv4-only after network interfaces are configured
 
@@ -2285,7 +2286,7 @@ EOF
   install -m 0755 -- "$staged/helper" "$IPV4_POLICY_HELPER"
   install -m 0644 -- "$staged/service" "$IPV4_POLICY_SERVICE"
   install -m 0644 -- "$staged/timer" "$IPV4_POLICY_TIMER"
-  printf '#!/bin/bash\n# Managed by vps-init.sh: IPv4-only policy\nset -Eeuo pipefail\nexec %q --ifup\n' "$IPV4_POLICY_HELPER" >"$staged/ifup"
+  printf '#!/bin/bash\n# Managed by 404-tool: IPv4-only policy\nset -Eeuo pipefail\nexec %q --ifup\n' "$IPV4_POLICY_HELPER" >"$staged/ifup"
   install -m 0755 -- "$staged/ifup" "$IPV4_POLICY_IFUP"
   systemctl daemon-reload
 }
@@ -2405,7 +2406,7 @@ apply_network_stack() {
   else
     ensure_dir "${NETWORK_SYSCTL%/*}"
     cat >"$NETWORK_SYSCTL" <<EOF
-# Managed by vps-init.sh
+# Managed by 404-tool
 net.ipv6.conf.all.disable_ipv6 = 0
 net.ipv6.conf.default.disable_ipv6 = 0
 net.ipv6.conf.lo.disable_ipv6 = 0
@@ -2473,7 +2474,7 @@ configure_tcp_tuning() {
   fi
   [[ " $available " == *' bbr '* ]] && bbr=true
   {
-    echo '# Managed by vps-init.sh'
+    echo '# Managed by 404-tool'
     cat <<'EOF'
 net.core.rmem_max = 33554432
 net.core.wmem_max = 33554432
@@ -2660,7 +2661,7 @@ install_sing_box() {
 # pre-existing policy-rc.d is moved aside and always put back, whatever the exit path. These
 # functions run in || contexts where errexit is off, so every file operation is checked.
 policy_rc_d_is_stub() {
-  [[ -f "$POLICY_RC_D" && ! -L "$POLICY_RC_D" ]] && grep -Fq -- "$POLICY_RC_D_MARK" "$POLICY_RC_D" 2>/dev/null
+  [[ -f "$POLICY_RC_D" && ! -L "$POLICY_RC_D" ]] && grep -Fq -e "$POLICY_RC_D_MARK" -e "${POLICY_RC_D_MARK/404-tool/404-vps-tools}" -- "$POLICY_RC_D" 2>/dev/null
 }
 
 policy_rc_d_block() {
@@ -3174,7 +3175,7 @@ configure_smartdns_apt_policy() {
   reject_symlink "$SMARTDNS_APT_PIN"
   make_mutable "$SMARTDNS_APT_PIN"
   cat >"$SMARTDNS_APT_PIN" <<'EOF'
-# Managed by vps-init.sh
+# Managed by 404-tool
 # SmartDNS is installed from the verified upstream GitHub .deb.
 # Prevent Debian archive versions (e.g. 40/46.x) from replacing the verified
 # upstream package. Upstream's .deb metadata uses YYYY.MM.DD-HHMM (binary prints 1.YYYY.MM.DD-HHMM).
@@ -3318,7 +3319,7 @@ neutralize_ssh_file() {
     {
       t=$0; sub(/^[[:space:]]+/, "", t); split(t, f, /[[:space:]=]+/); k=tolower(f[1])
       if (k=="match") global=0
-      if (global && blocked[k] && t !~ /^#/) { print "# Disabled by vps-init.sh: " $0; next }
+      if (global && blocked[k] && t !~ /^#/) { print "# Disabled by 404-tool: " $0; next }
       print
     }
   ' "$f" >"$staged"
@@ -3337,7 +3338,7 @@ write_ssh_dropin() {
   install -d -m 0755 "$SSH_DIR"
   make_mutable "$SSH_DROPIN"
   {
-    echo '# Managed by vps-init.sh'
+    echo '# Managed by 404-tool'
     if ssh_has_backup_port; then echo 'Port 22'; fi
     cat <<EOF
 Port $SSH_PORT
@@ -3828,12 +3829,13 @@ EOF
 
 configure_console_logging() {
   local content output
-  content=$'# 由 404-vps-tools 写入：UFW 拦截日志保留在 journal，避免刷屏控制台。\nkernel.printk = 4 4 1 7'
+  content=$'# 由 404-tool 写入：UFW 拦截日志保留在 journal，避免刷屏控制台。\nkernel.printk = 4 4 1 7'
   if [[ -L "$PRINTK_SYSCTL" || ( -e "$PRINTK_SYSCTL" && ! -f "$PRINTK_SYSCTL" ) ]]; then
     warn "$PRINTK_SYSCTL 不是普通文件，已跳过控制台日志配置。"
     return 0
   fi
-  if ! cmp -s -- "$PRINTK_SYSCTL" <(printf '%s\n' "$content"); then
+  if ! cmp -s -- "$PRINTK_SYSCTL" <(printf '%s\n' "$content") &&
+    ! cmp -s -- "$PRINTK_SYSCTL" <(printf '%s\n' "${content/404-tool/404-vps-tools}"); then
     if ! ensure_dir "${PRINTK_SYSCTL%/*}" || ! make_mutable "$PRINTK_SYSCTL" nonfatal ||
       ! printf '%s\n' "$content" >"$PRINTK_SYSCTL" || ! chmod 0644 "$PRINTK_SYSCTL"; then
       warn "无法写入控制台日志配置 $PRINTK_SYSCTL。"
@@ -4166,26 +4168,43 @@ hardening_backup() {
   fi
 }
 
+trusted_keys_state_path() {
+  if [[ ! -e "$TRUSTED_KEYS_STATE" && ! -L "$TRUSTED_KEYS_STATE" && -f "$LEGACY_TRUSTED_KEYS_STATE" ]]; then
+    printf '%s\n' "$LEGACY_TRUSTED_KEYS_STATE"
+  else
+    printf '%s\n' "$TRUSTED_KEYS_STATE"
+  fi
+}
+
 record_trusted_keys() {
-  local fingerprints
+  local fingerprints state
   if [[ "$REUSE_PUBLIC_KEY" == true ]]; then fingerprints=$REUSED_KEY_FINGERPRINTS
   else fingerprints=$(ssh_public_key_fingerprints <<<"$PUBLIC_KEY"); fi
   [[ -n "$fingerprints" ]] || die '没有已确认的公钥指纹。'
   reject_symlink "${TRUSTED_KEYS_STATE%/*}"
   reject_symlink "$TRUSTED_KEYS_STATE"
   hardening_backup "$TRUSTED_KEYS_STATE"
+  state=$(trusted_keys_state_path)
+  if [[ -f "$LEGACY_TRUSTED_KEYS_STATE" || -L "$LEGACY_TRUSTED_KEYS_STATE" ]]; then
+    reject_symlink "${LEGACY_TRUSTED_KEYS_STATE%/*}"
+    hardening_backup "$LEGACY_TRUSTED_KEYS_STATE"
+  fi
   install -d -o root -g root -m 0700 "${TRUSTED_KEYS_STATE%/*}"
   # Replace this account's record only; keep decisions for other accounts.
-  { if [[ -f "$TRUSTED_KEYS_STATE" ]]; then awk -F '\t' -v p="$AUTHORIZED_KEYS" '$1 != p' "$TRUSTED_KEYS_STATE"; fi
+  { if [[ -f "$state" ]]; then awk -F '\t' -v p="$AUTHORIZED_KEYS" '$1 != p' "$state"; fi
     while IFS= read -r fp; do printf '%s\t%s\n' "$AUTHORIZED_KEYS" "$fp"; done <<<"$fingerprints"
   } >"$TMP_DIR/trusted-keys"
   install -o root -g root -m 0600 "$TMP_DIR/trusted-keys" "$TRUSTED_KEYS_STATE"
   cmp -s "$TMP_DIR/trusted-keys" "$TRUSTED_KEYS_STATE" || die '公钥指纹记录验证失败。'
+  if [[ -f "$LEGACY_TRUSTED_KEYS_STATE" ]]; then
+    rm -- "$LEGACY_TRUSTED_KEYS_STATE"
+    rmdir -- "${LEGACY_TRUSTED_KEYS_STATE%/*}" 2>/dev/null || true
+  fi
 }
 
 write_security_update_policy() {
   cat <<'EOF'
-// Managed by 404-vps-tools. Preserve dpkg holds and exclude external packages.
+// Managed by 404-tool. Preserve dpkg holds and exclude external packages.
 #clear Unattended-Upgrade::Allowed-Origins;
 #clear Unattended-Upgrade::Origins-Pattern;
 Unattended-Upgrade::Origins-Pattern {
@@ -4472,15 +4491,16 @@ audit_regular_key_path() {
 }
 
 audit_keys() {
-  local file line fp comment recorded count owner mode ownership
+  local file line fp comment recorded count owner mode ownership state
+  state=$(trusted_keys_state_path)
   for file in "$AUDIT_ROOT"/root/.ssh/authorized_keys "$AUDIT_ROOT"/home/*/.ssh/authorized_keys; do
     [[ -e "$file" || -L "$file" ]] || continue
     if ! audit_regular_key_path "$file"; then audit_add B keys "$file" '路径不是普通文件或含软链接，只报告'; continue; fi
     recorded=''
-    if audit_regular_key_path "$TRUSTED_KEYS_STATE"; then
-      IFS=' ' read -r owner mode < <(stat -c '%u %a' "$TRUSTED_KEYS_STATE")
+    if audit_regular_key_path "$state"; then
+      IFS=' ' read -r owner mode < <(stat -c '%u %a' "$state")
       if [[ "$owner" == 0 ]] && (( !(8#$mode & 022) )); then
-        recorded=$(awk -F '\t' -v p="$file" '$1 == p {print $2}' "$TRUSTED_KEYS_STATE")
+        recorded=$(awk -F '\t' -v p="$file" '$1 == p {print $2}' "$state")
       fi
     fi
     count=$(ssh_public_key_fingerprints "$file" | sort -u | wc -l) || count=0
@@ -5280,6 +5300,291 @@ print_report() {
   printf '%s请保持当前 SSH 会话，并从另一终端验证所需的 SSH 监听地址和端口。%s\n' "$C_YELLOW" "$C_RESET"
 }
 
+google_region_source() {
+  cat <<'GG_STATUS_EOF'
+#!/bin/sh
+
+set -eu
+
+LC_ALL=C
+export LC_ALL
+
+unknown_result() {
+  case $1 in
+    youtube) printf 'YouTube: UNKNOWN\n' ;;
+    search) printf 'Google Search: UNKNOWN\n' ;;
+    login) printf 'Google Sign-in: UNKNOWN\n' ;;
+    gemini) printf 'Gemini: UNKNOWN\n' ;;
+  esac
+}
+
+if ! command -v curl >/dev/null 2>&1 || ! command -v awk >/dev/null 2>&1; then
+  unknown_result youtube
+  unknown_result search
+  unknown_result login
+  unknown_result gemini
+  exit 0
+fi
+
+marker='
+__GG_STATUS_METADATA__:'
+user_agent='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36'
+readonly marker user_agent
+
+check_service() {
+  check_mode=$1
+  check_url=$2
+  check_cookie=$3
+  response=''
+  result=''
+
+  if [ -n "$check_cookie" ]; then
+    set -- --header "Cookie: $check_cookie"
+  else
+    set --
+  fi
+
+  if ! response=$(curl \
+    -4 \
+    --silent \
+    --location \
+    --compressed \
+    --connect-timeout 3 \
+    --max-time 6 \
+    --max-redirs 5 \
+    --proto '=https' \
+    --proto-redir '=https' \
+    --user-agent "$user_agent" \
+    --header 'Accept-Language: en-US,en;q=0.9' \
+    "$@" \
+    --write-out "${marker}%{http_code}|%{url_effective}|%{content_type}" \
+    "$check_url" 2>/dev/null); then
+    unknown_result "$check_mode"
+    return
+  fi
+
+  if ! result=$(printf '%s' "$response" | awk -v mode="$check_mode" '
+    function unknown(mode) {
+      if (mode == "youtube") return "YouTube: UNKNOWN"
+      if (mode == "search") return "Google Search: UNKNOWN"
+      if (mode == "login") return "Google Sign-in: UNKNOWN"
+      return "Gemini: UNKNOWN"
+    }
+
+    function last_index(text, needle, offset, found, relative) {
+      offset = 1
+      found = 0
+      while ((relative = index(substr(text, offset), needle)) != 0) {
+        found = offset + relative - 1
+        offset = found + 1
+      }
+      return found
+    }
+
+    function valid_region(value) {
+      return length(value) == 2 && value ~ /^[A-Z][A-Z]$/
+    }
+
+    function scan_youtube_regions(text, key, kind, needle, position, relative, value) {
+      needle = "\"" key "\""
+      position = 1
+      while ((relative = index(substr(text, position), needle)) != 0) {
+        position += relative - 1 + length(needle)
+        while (substr(text, position, 1) ~ /^[[:space:]]$/) position++
+        if (substr(text, position, 1) != ":") continue
+        position++
+        while (substr(text, position, 1) ~ /^[[:space:]]$/) position++
+        if (substr(text, position, 1) != "\"") continue
+        value = substr(text, position + 1, 2)
+        if (substr(text, position + 3, 1) != "\"" || !valid_region(value)) {
+          position++
+          continue
+        }
+        if (value == "CN") {
+          youtube_cn = 1
+        } else if (kind == "inner" && youtube_inner == "") {
+          youtube_inner = value
+        } else if (kind == "content" && youtube_content == "") {
+          youtube_content = value
+        }
+        position += 4
+      }
+    }
+
+    function youtube_result(body, status, url, type) {
+      if (body == "" || status != "200" ||
+          !(url == "https://www.youtube.com" ||
+            index(url, "https://www.youtube.com/") == 1) ||
+          index(type, "text/html") != 1) return unknown("youtube")
+      if (index(body, "<title>Before you continue to YouTube</title>") ||
+          index(body, "consent.youtube.com/save")) return unknown("youtube")
+      if (index(body, "www.google.cn")) youtube_cn = 1
+      scan_youtube_regions(body, "INNERTUBE_CONTEXT_GL", "inner")
+      scan_youtube_regions(body, "contentRegion", "content")
+      if (youtube_cn) return "YouTube: CN"
+      if (youtube_inner != "") return "YouTube: NOT_CN [" youtube_inner "]"
+      if (youtube_content != "") return "YouTube: NOT_CN [" youtube_content "]"
+      return unknown("youtube")
+    }
+
+    function search_result(body, status, url, type, lower, prefix, rest, slash, suffix, path) {
+      prefix = "https://www.google."
+      if (body == "" || index(type, "text/html") != 1 ||
+          index(url, prefix) != 1) return unknown("search")
+      rest = substr(url, length(prefix) + 1)
+      slash = index(rest, "/")
+      if (!slash) return unknown("search")
+      suffix = substr(rest, 1, slash - 1)
+      path = substr(rest, slash)
+      if (suffix !~ /^([a-z][a-z]|[a-z][a-z][a-z]|(com|co)\.[a-z][a-z])$/) {
+        return unknown("search")
+      }
+      lower = tolower(body)
+      if (index(path, "/sorry/") == 1 ||
+          index(lower, "unusual traffic from your computer network") ||
+          index(lower, "our systems have detected unusual traffic") ||
+          index(lower, "recaptcha/api") || index(lower, "g-recaptcha")) {
+        return "Google Search: CHALLENGE"
+      }
+      if (index(lower, "unaddressed abuse") ||
+          index(lower, "your request has been blocked") ||
+          index(lower, "this request has been blocked") ||
+          index(lower, "<title>access denied</title>")) {
+        return "Google Search: BLOCKED"
+      }
+      if (status == "403" || status == "429" || status == "451") {
+        return "Google Search: BLOCKED"
+      }
+      if (status == "200" &&
+          (path == "/search" || index(path, "/search?") == 1) &&
+          index(lower, "google search</title>") &&
+          (index(lower, "/search?") || index(lower, "action=\"/search\"") ||
+           index(lower, "name=\"q\""))) {
+        return "Google Search: OK"
+      }
+      return unknown("search")
+    }
+
+    function login_result(body, status, url, type, lower) {
+      if (body == "" || index(type, "text/html") != 1 ||
+          index(url, "https://accounts.google.com/") != 1) return unknown("login")
+      lower = tolower(body)
+      if (index(url, "/challenge/") || index(url, "/signin/challenge") ||
+          index(url, "/signin/v2/challenge") ||
+          index(lower, "<title>verify your identity</title>") ||
+          index(lower, "unusual traffic from your computer network")) {
+        return "Google Sign-in: CHALLENGE"
+      }
+      if (index(lower, "your request has been blocked") ||
+          index(lower, "this request has been blocked") ||
+          index(lower, "<title>access denied</title>")) {
+        return "Google Sign-in: BLOCKED"
+      }
+      if (status == "403" || status == "429" || status == "451") {
+        return "Google Sign-in: BLOCKED"
+      }
+      if (status == "200" && index(url, "/signin/identifier") &&
+          index(lower, "<title>sign in - google accounts</title>") &&
+          index(lower, "id=\"identifierid\"") &&
+          index(lower, "identifiernext") && index(lower, "name=\"identifier\"")) {
+        return "Google Sign-in: REACHABLE"
+      }
+      return unknown("login")
+    }
+
+    function gemini_region(body, needle, offset, relative, position, value) {
+      needle = ",2,1,200,\""
+      offset = 1
+      while ((relative = index(substr(body, offset), needle)) != 0) {
+        position = offset + relative - 1
+        value = substr(body, position + length(needle), 3)
+        if (value ~ /^[A-Z][A-Z][A-Z]$/ &&
+            substr(body, position + length(needle) + 3, 1) == "\"") return value
+        offset = position + length(needle)
+      }
+      return ""
+    }
+
+    function gemini_result(body, status, url, type, lower, region) {
+      if (body == "" || index(type, "text/html") != 1 ||
+          !(url == "https://gemini.google.com" ||
+            index(url, "https://gemini.google.com/") == 1)) return unknown("gemini")
+      lower = tolower(body)
+      if (index(body, "45631641,null,false") ||
+          index(lower, "gemini is not currently supported in your country") ||
+          index(lower, "gemini is not available in your location") ||
+          index(lower, "gemini is not available in your country") ||
+          index(lower, "gemini does not currently support your country/region") ||
+          index(lower, "this country is not supported")) {
+        return "Gemini: BLOCKED"
+      }
+      if (status == "403" || status == "451") return "Gemini: BLOCKED"
+      if (status == "200" && index(lower, "google gemini</title>") &&
+          index(body, "45631641,null,true")) {
+        region = gemini_region(body)
+        if (region != "") return "Gemini: AVAILABLE [" region "]"
+        return "Gemini: AVAILABLE"
+      }
+      return unknown("gemini")
+    }
+
+    BEGIN {
+      RS = sprintf("%c", 1)
+      marker = "\n__GG_STATUS_METADATA__:"
+    }
+
+    {
+      marker_at = last_index($0, marker)
+      if (marker_at == 0) {
+        print unknown(mode)
+        next
+      }
+      body = substr($0, 1, marker_at - 1)
+      metadata = substr($0, marker_at + length(marker))
+      first_separator = index(metadata, "|")
+      if (first_separator == 0) {
+        print unknown(mode)
+        next
+      }
+      status = substr(metadata, 1, first_separator - 1)
+      metadata = substr(metadata, first_separator + 1)
+      second_separator = index(metadata, "|")
+      if (second_separator == 0) {
+        print unknown(mode)
+        next
+      }
+      url = substr(metadata, 1, second_separator - 1)
+      type = substr(metadata, second_separator + 1)
+
+      if (mode == "youtube") print youtube_result(body, status, url, type)
+      else if (mode == "search") print search_result(body, status, url, type)
+      else if (mode == "login") print login_result(body, status, url, type)
+      else print gemini_result(body, status, url, type)
+    }
+  '); then
+    unknown_result "$check_mode"
+    return
+  fi
+
+  if [ -n "$result" ]; then
+    printf '%s\n' "$result"
+  else
+    unknown_result "$check_mode"
+  fi
+}
+
+check_service youtube 'https://www.youtube.com/premium' 'CONSENT=YES+cb.20220301-11-p0.en+FX+700'
+check_service search 'https://www.google.com/search?q=curl&hl=en' ''
+check_service login 'https://accounts.google.com/' ''
+check_service gemini 'https://gemini.google.com/' ''
+GG_STATUS_EOF
+}
+
+run_google_region_check() {
+  log 'Google 地区检测（只读）…'
+  sh -c "$(google_region_source)" gg-status
+}
+
 select_install_mode() {
   [[ -z "$INSTALL_MODE" ]] || return 0
   local choice=''
@@ -5288,7 +5593,7 @@ select_install_mode() {
       ui_use_target tty
       {
         printf '\n'
-        ui_box_top "404-vps-tools · debian-init.sh v$SCRIPT_VERSION"
+        ui_box_top "404-tool · debian-init.sh v$SCRIPT_VERSION"
         ui_menu_item 1 '快速初始化'
         ui_menu_item 2 '自定义初始化'
         ui_menu_item 3 '仅安装/更新 SmartDNS'
@@ -5298,12 +5603,13 @@ select_install_mode() {
         ui_menu_item 7 '系统清理'
         ui_menu_item 8 '安全加固（体检 → 建议 → 确认后执行）' "$C_YELLOW"
         ui_menu_item 9 '重装为官方 Debian 13（会清空整机）' "${C_BOLD}${C_RED}"
+        ui_menu_item 10 'Google 地区检测'
         ui_menu_item 0 '退出' "$C_DIM"
         ui_box_bottom
       } >/dev/tty
       ui_use_target out
     fi
-    read_tty '请选择 [0-9]: ' choice
+    read_tty '请选择 [0-10]: ' choice
     case "$choice" in
       1) INSTALL_MODE=quick; return 0 ;;
       2) INSTALL_MODE=custom; return 0 ;;
@@ -5315,6 +5621,7 @@ select_install_mode() {
       7) INSTALL_MODE=cleanup; return 0 ;;
       8) INSTALL_MODE=hardening; return 0 ;;
       9) INSTALL_MODE=reinstall; return 0 ;;
+      10) INSTALL_MODE=google-region; return 0 ;;
       *) printf '无效选择。\n' >/dev/tty ;;
     esac
   done
@@ -7313,7 +7620,7 @@ ensure_dhcpcd_noarp() {
         log_msg "late: cannot read $dn_conf, noarp not added"
         return 0
     fi
-    if ! (printf '\n# Added by 404-vps-tools [9]: the provider may answer ARP for the leased address (proxy ARP);\n# dhcpcd'\''s address conflict check would then drop the lease in a loop.\nnoarp\n' >> "$dn_conf") 2>/dev/null; then
+    if ! (printf '\n# Added by 404-tool [9]: the provider may answer ARP for the leased address (proxy ARP);\n# dhcpcd'\''s address conflict check would then drop the lease in a loop.\nnoarp\n' >> "$dn_conf") 2>/dev/null; then
         log_msg "late: failed to add noarp to $dn_conf"
         return 0
     fi
@@ -7751,6 +8058,10 @@ run_reinstall() {
 main() {
   parse_args "$@"
   select_install_mode
+  if [[ "$INSTALL_MODE" == google-region ]]; then
+    run_google_region_check
+    return
+  fi
   if [[ "$INSTALL_MODE" == reinstall ]]; then
     # Not preflight: that creates a backup directory. No ensure_system_dns either.
     reinstall_preflight

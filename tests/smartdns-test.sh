@@ -394,6 +394,9 @@ case "$POLICY_TEST_SCENARIO" in
     fi ;;
   ipv4*)
     [[ ! -e "$NETWORK_SYSCTL" ]]
+    for path in "${IPV4_POLICY_FILES[@]}"; do
+      grep -Fxq '# Managed by 404-tool: IPv4-only policy' "$path"
+    done
     grep -Fxq 'OnActiveSec=1s' "$IPV4_POLICY_TIMER"
     grep -Fxq 'OnUnitInactiveSec=1h' "$IPV4_POLICY_TIMER"
     grep -Fxq 'AccuracySec=1min' "$IPV4_POLICY_TIMER"
@@ -770,7 +773,7 @@ auto_flow() {
   NETWORK_STACK=${MOCK_PROBE:-dual}
   finalize_ipv6_stack
 }
-expected_file=$'# Managed by vps-init.sh\n# IPv6 restored by Auto: overrides unmanaged disable_ipv6 settings\nnet.ipv6.conf.all.disable_ipv6 = 0\nnet.ipv6.conf.default.disable_ipv6 = 0\nnet.ipv6.conf.lo.disable_ipv6 = 0'
+expected_file=$'# Managed by 404-tool\n# IPv6 restored by Auto: overrides unmanaged disable_ipv6 settings\nnet.ipv6.conf.all.disable_ipv6 = 0\nnet.ipv6.conf.default.disable_ipv6 = 0\nnet.ipv6.conf.lo.disable_ipv6 = 0'
 
 # --- collection: prompt, defaults, and when nothing is asked ---------------------------
 reset
@@ -837,6 +840,14 @@ reset
 printf '%s\n' '# Managed by vps-init.sh' 'net.ipv6.conf.all.disable_ipv6 = 1' >"$d/etc/99-disable-ipv6.conf"
 collect_ipv6_boot_policy
 eq pending "$IPV6_BOOT_STATE" 'managed legacy file is pending'
+for marker in 404-tool 404-vps-tools 404notfound; do
+  printf '# Managed by %s\nnet.ipv6.conf.all.disable_ipv6 = 1\n' "$marker" >"$NETWORK_SYSCTL"
+  managed_ipv6_policy "$NETWORK_SYSCTL" || fail "IPv6 marker not recognized: $marker"
+done
+for marker in 404-tool 404-vps-tools vps-init.sh; do
+  printf '# Managed by %s: IPv4-only policy\n' "$marker" >"$TMP_DIR/ipv4-marker"
+  managed_ipv4_policy_file "$TMP_DIR/ipv4-marker" || fail "IPv4 marker not recognized: $marker"
+done
 eval "$original_state_stub"
 # A provider-owned network file cannot be replaced: no prompt, keep.
 reset

@@ -1,6 +1,6 @@
 name: Release
 
-# A vMAJOR.MINOR.PATCH tag on a commit that is already on main publishes the three scripts and
+# A vMAJOR.MINOR.PATCH tag on a commit that is already on main publishes the two scripts and
 # SHA256SUMS. Everything is built from the repository itself; nothing external is downloaded.
 on:
   push:
@@ -85,9 +85,9 @@ jobs:
       - name: Package scripts and checksums
         run: |
           mkdir dist
-          cp debian-init.sh alpine-init.sh gg-status dist/
+          cp debian-init.sh alpine-init.sh dist/
           cd dist
-          sha256sum debian-init.sh alpine-init.sh gg-status > SHA256SUMS
+          sha256sum debian-init.sh alpine-init.sh > SHA256SUMS
           sha256sum --check SHA256SUMS
           cd ..
           ls -l dist
@@ -108,7 +108,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$TAG" \
-            dist/debian-init.sh dist/alpine-init.sh dist/gg-status dist/SHA256SUMS \
+            dist/debian-init.sh dist/alpine-init.sh dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "$TAG" \

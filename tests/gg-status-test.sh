@@ -3,10 +3,10 @@
 set -Eeuo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-script="$repo_root/gg-status"
 test_shell=${GG_STATUS_SHELL:-/bin/sh}
 test_root=$(mktemp -d)
 mock_bin="$test_root/bin"
+mock_path="$mock_bin:$PATH"
 curl_log="$test_root/curl.log"
 
 cleanup() {
@@ -14,6 +14,15 @@ cleanup() {
 }
 
 trap cleanup EXIT
+(
+  # shellcheck disable=SC1091
+  source "$repo_root/debian-init.sh"
+  trap - EXIT ERR HUP INT TERM
+  google_region_source
+) >"$test_root/gg-status"
+script="$test_root/gg-status"
+cmp -- "$repo_root/tests/fixtures/gg-status-f0c8d06.txt" "$script"
+"$test_shell" -n "$script"
 mkdir -p "$mock_bin"
 
 cat > "$mock_bin/curl" <<'EOF'
@@ -145,7 +154,7 @@ run_fixture() {
     GG_SEARCH_CASE="$search_case" \
     GG_LOGIN_CASE="$login_case" \
     GG_GEMINI_CASE="$gemini_case" \
-    PATH="$mock_bin:$PATH" \
+    PATH="$mock_path" \
     "$test_shell" "$script"
   )
 
@@ -180,7 +189,7 @@ run_large_fixture() {
   output=$(
     GG_CURL_LOG="$curl_log" \
     GG_LARGE_CASE="$large_case" \
-    PATH="$mock_bin:$PATH" \
+    PATH="$mock_path" \
     "$test_shell" "$script"
   )
   elapsed=$((($(date +%s%N) - started) / 1000000))
