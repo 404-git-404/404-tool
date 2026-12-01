@@ -6,6 +6,7 @@ repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 test_shell=${GG_STATUS_SHELL:-/bin/sh}
 test_root=$(mktemp -d)
 mock_bin="$test_root/bin"
+mock_path="$mock_bin:$PATH"
 curl_log="$test_root/curl.log"
 
 cleanup() {
@@ -153,7 +154,7 @@ run_fixture() {
     GG_SEARCH_CASE="$search_case" \
     GG_LOGIN_CASE="$login_case" \
     GG_GEMINI_CASE="$gemini_case" \
-    PATH="$mock_bin:$PATH" \
+    PATH="$mock_path" \
     "$test_shell" "$script"
   )
 
@@ -188,7 +189,7 @@ run_large_fixture() {
   output=$(
     GG_CURL_LOG="$curl_log" \
     GG_LARGE_CASE="$large_case" \
-    PATH="$mock_bin:$PATH" \
+    PATH="$mock_path" \
     "$test_shell" "$script"
   )
   elapsed=$((($(date +%s%N) - started) / 1000000))
