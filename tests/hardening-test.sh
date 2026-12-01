@@ -501,6 +501,7 @@ audit_debian_package official || fail 'seven-space Debian origin at priority 100
 (
   rm "$TRUSTED_KEYS_STATE"
   printf '%s\n' "$current" >"$file"
+  # shellcheck disable=SC2317 # Called indirectly by run_security_hardening.
   ask_yes_no() { fail 'prompted when only the current session key is present'; }
   run_security_hardening >"$work/current-key-only"
   [[ ${#AUDIT_FINDINGS[@]} == 0 ]] || fail 'reported the current session key as a finding'
@@ -529,7 +530,9 @@ audit_debian_package official || fail 'seven-space Debian origin at priority 100
 (
   eval "fixture_$(declare -f apt-cache)"
   eval "fixture_$(declare -f dpkg-query)"
+  # shellcheck disable=SC2317 # Called indirectly by collect_security_audit.
   uname() { [[ "$1" == -r ]]; printf '%s\n' "$fixture_release"; }
+  # shellcheck disable=SC2317
   dpkg-query() {
     if [[ "$1" == -W && "$2" == '-f=${binary:Package}\t${db:Status-Status}\t${Version}\n' ]]; then
       printf '%s\tinstalled\t1.0\n' "linux-image-$fixture_release:amd64" removed-from-sources outdated vendor-only
@@ -538,6 +541,7 @@ audit_debian_package official || fail 'seven-space Debian origin at priority 100
       fixture_dpkg-query "$@"
     fi
   }
+  # shellcheck disable=SC2317
   apt-cache() {
     local package
     if (( $# == 5 )); then fixture_apt-cache "$@"; return; fi
@@ -563,6 +567,7 @@ audit_debian_package official || fail 'seven-space Debian origin at priority 100
   grep -Fx $'B\tpackage\toutdated\t已安装版本不在当前软件源里，源里有 2.0：先运行 [6] 更新系统再看' "$work/package-hints"
   grep -Fx $'B\tpackage\tvendor-only\t本地缓存不能证明已安装版本来自 Debian 官方源（包括缓存缺失或旧版本），请核实' "$work/package-hints"
   (
+    # shellcheck disable=SC2317 # Called indirectly by collect_security_audit.
     audit_preload_apt_policies() { return 1; }
     collect_security_audit
     printf '%s\n' "${AUDIT_FINDINGS[@]}"
