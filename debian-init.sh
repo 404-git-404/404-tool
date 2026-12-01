@@ -902,7 +902,7 @@ show_apt_holders() {
 
 apt_mark_retry() {
   local start=$SECONDS error status remaining delay waited=false
-  local lock_error='Could not get lock|Unable to acquire the dpkg frontend lock|Unable to lock the administration directory|is another process using it'
+  local lock_error='Could not get lock|Unable to acquire the dpkg frontend lock|Unable to lock the administration directory|is another process using it|dpkg (frontend|database) lock (was|is) locked by|dpkg status database is locked by another process'
   while true; do
     # Capture only stderr. The final dot preserves its trailing newlines.
     if error=$(
@@ -3137,7 +3137,7 @@ install_smartdns_package() {
     current_text=$(smartdns -v 2>/dev/null | awk 'NF{print; exit}' || true)
     current=$(awk '{print $2}' <<<"$current_text")
   fi
-  apt_mark_retry unhold smartdns >/dev/null 2>&1 || true
+  apt_mark_retry unhold smartdns >/dev/null || true
   if [[ "$current" == "$SMARTDNS_VERSION" ]]; then
     log "SmartDNS 已是目标版本：$current；跳过安装。"
     return 0
@@ -3182,7 +3182,7 @@ Package: smartdns
 Pin: release o=Debian
 Pin-Priority: -1
 EOF
-  apt_mark_retry unhold smartdns >/dev/null 2>&1 || true
+  apt_mark_retry unhold smartdns >/dev/null || true
   log "SmartDNS APT policy 已设置：当前 $installed_version；不使用永久 apt-mark hold。"
 }
 
@@ -4464,7 +4464,7 @@ audit_regular_key_path() {
 }
 
 audit_keys() {
-  local file line fp comment recorded count owner mode detail
+  local file line fp comment recorded count owner mode ownership
   for file in "$AUDIT_ROOT"/root/.ssh/authorized_keys "$AUDIT_ROOT"/home/*/.ssh/authorized_keys; do
     [[ -e "$file" || -L "$file" ]] || continue
     if ! audit_regular_key_path "$file"; then audit_add B keys "$file" '路径不是普通文件或含软链接，只报告'; continue; fi
@@ -4483,11 +4483,13 @@ audit_keys() {
       [[ -z "$AUDIT_SESSION_KEY" || "$fp" != "$AUDIT_SESSION_KEY" ]] || continue
       comment=$(ssh-keygen -l -f /dev/stdin < <(printf '%s\n' "$line") 2>/dev/null || printf '%s' "$line")
       if [[ -n "$recorded" ]] && grep -Fxq "$fp" < <(printf '%s\n' "$recorded"); then continue; fi
-      detail="$fp；$([[ -n "$recorded" ]] && echo '不是你提供的' || echo '没有归属记录，请选择保留哪些')；$comment；共 $count 把；当前会话=未匹配"
+      ownership='没有归属记录'
+      if [[ -n "$recorded" ]]; then ownership='不是你提供的'; fi
       if [[ -n "$AUDIT_SESSION_KEY" ]]; then
-        audit_add A key "$file" "$detail"
+        if [[ -z "$recorded" ]]; then ownership+='，请选择保留哪些'; fi
+        audit_add A key "$file" "$fp；$ownership；$comment；共 $count 把；当前会话=未匹配"
       else
-        audit_add B keys "$file" "$detail；无法确定当前会话，只报告"
+        audit_add B keys "$file" "$fp；$ownership；$comment；共 $count 把；当前会话=无法确定，只报告"
       fi
     done <"$file"
   done
@@ -4680,6 +4682,7 @@ collect_security_audit() {
   local file package status unit path uid user effective command keys listener local_address pid exe cloud_detail exim4_found=false key_ok=true key_path
   local arch version audit_cache_mode=batched
   local release flavour meta policy candidate package_detail
+  local auto_packages='' auto_state=unread auto_alias
   local AUDIT_DEBIAN_SOURCES
   AUDIT_DEBIAN_SOURCES=$(audit_debian_official_sources)
   local -a key_paths=() installed_packages=()
@@ -4731,12 +4734,37 @@ collect_security_audit() {
         flavour=${release##*[0-9]-}
         meta=linux-image-$flavour
         if [[ -z "${AUDIT_PACKAGE_VERSIONS[$meta]-}" ]]; then
-          package_detail+="；系统里没有内核元包 $meta，大版本升级后内核拿不到更新：请运行 apt-get install $meta 后重启"
+          candidate=''
+          if audit_read_package_policy "$meta" policy; then
+            candidate=$(awk '$1 == "Candidate:" {print $2; exit}' <<<"$policy")
+          fi
+          if [[ -n "$candidate" && "$candidate" != '(none)' ]]; then
+            package_detail+="；系统里没有内核元包 $meta，大版本升级后内核拿不到更新：请运行 apt-get install $meta 后重启"
+          else
+            package_detail+="；系统里没有内核元包 $meta，当前软件源里也找不到它，请确认内核来源"
+          fi
         fi
       elif audit_read_package_policy "$package" policy; then
         candidate=$(awk '$1 == "Candidate:" {print $2; exit}' <<<"$policy")
         if [[ "$candidate" == '(none)' ]]; then
           package_detail='当前软件源里已没有这个包（多为系统大版本升级后遗留的旧包），不需要可用 [7] 系统清理'
+          if [[ "$auto_state" == unread ]]; then
+            if auto_packages=$(apt-mark showauto 2>/dev/null); then auto_state=known; else auto_state=failed; fi
+          fi
+          if [[ "$auto_state" == known ]]; then
+            # APT may omit the native architecture; keep foreign architectures distinct.
+            auto_alias=$package
+            if [[ -n "$arch" ]]; then
+              case "$package" in
+                *:"$arch") auto_alias=${package%:*} ;;
+                *:*) ;;
+                *) auto_alias=$package:$arch ;;
+              esac
+            fi
+            if ! grep -Fxq -e "$package" -e "$auto_alias" <<<"$auto_packages"; then
+              package_detail="当前软件源里已没有这个包（多为系统大版本升级后遗留的旧包）；它是手动安装的，[7] 不会删，不需要可运行 apt-get remove $package"
+            fi
+          fi
         elif [[ -n "$candidate" && "$candidate" != "${AUDIT_PACKAGE_VERSIONS[$package]}" ]] &&
              audit_debian_version "$candidate" "$policy" "$AUDIT_DEBIAN_SOURCES"; then
           package_detail="已安装版本不在当前软件源里，源里有 $candidate：先运行 [6] 更新系统再看"
@@ -5557,9 +5585,11 @@ cleanup_autoremove_safe() {
     return 1
   fi
   # The existing *initramfs* protection also covers cloud-initramfs-*.
+  # zstd, busybox, busybox-static, cpio and klibc-utils are used to build initramfs images.
   case "${package%%:*}" in
     linux-*|kernel-*|kmod|grub*|*initramfs*|*systemd*|*pam*|*nss*|*ssh*|*smartdns*|*sing-box*|*fail2ban*|*nft*|*iptables*|*ufw*|\
-    ifupdown|ifupdown2|isc-dhcp-client|isc-dhcp-common|dhcpcd|dhcpcd-base|dhcpcd5|udhcpc|netplan.io|network-manager|cloud-init|cloud-guest-utils|openresolv|resolvconf|ifenslave|vlan|bridge-utils)
+    ifupdown|ifupdown2|isc-dhcp-client|isc-dhcp-common|dhcpcd|dhcpcd-base|dhcpcd5|udhcpc|netplan.io|network-manager|cloud-init|cloud-guest-utils|openresolv|resolvconf|ifenslave|vlan|bridge-utils|\
+    zstd|busybox|busybox-static|cpio|klibc-utils|dracut*|postgresql-[0-9]*|tzdata|shim*)
       CLEANUP_BLOCK_REASON='属于受保护类别'
       return 1 ;;
   esac
@@ -5583,7 +5613,7 @@ cleanup_remove_packages() {
   fi
   # Recheck dependencies after confirmation. dpkg removes only these exact
   # packages and enforces dependencies under its own locks.
-  if ! plan=$(apt-get -s remove -- "${packages[@]}") || ! current=$(cleanup_apt_plan "$plan"); then
+  if ! plan=$(apt-get -s -o APT::Get::AutomaticRemove=false remove -- "${packages[@]}") || ! current=$(cleanup_apt_plan "$plan"); then
     CLEANUP_RESULT='失败（无法重新验证删除计划）'
     return
   fi
@@ -5639,7 +5669,7 @@ cleanup_orphan_packages() {
     CLEANUP_RESULT="跳过（全部 ${#protected[@]} 个候选都受保护）"
     return
   fi
-  if ! plan=$(apt-get -s remove -- "${packages[@]}") || ! actual=$(cleanup_apt_plan "$plan") ||
+  if ! plan=$(apt-get -s -o APT::Get::AutomaticRemove=false remove -- "${packages[@]}") || ! actual=$(cleanup_apt_plan "$plan") ||
      [[ "$(sort <<<"$actual")" != "$(printf '%s\n' "${packages[@]}" | sort)" ]]; then
     CLEANUP_RESULT='跳过（只删除未受保护的包时，APT 计划会连带其他包）'
     return
@@ -5647,6 +5677,7 @@ cleanup_orphan_packages() {
   versions=$(dpkg-query -W -- "${packages[@]}") || return 0
   printf '将删除 %s 个无用软件包：\n' "${#packages[@]}"
   printf '  - %s\n' "${packages[@]}"
+  printf '%s\n' '提示：APT 看不到包管理器之外的程序（/usr/local、自建 venv 等）；若它们还在用上面的旧库或旧 Python，请选「否」'
   cleanup_remove_packages 无用软件包 "$versions" "${packages[@]}"
   if [[ "$CLEANUP_RESULT" == 已清理 ]]; then
     CLEANUP_RESULT="已清理 ${#packages[@]} 个"

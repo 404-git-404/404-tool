@@ -515,12 +515,14 @@ audit_debian_package official || fail 'seven-space Debian origin at priority 100
   collect_security_audit
   [[ ${#AUDIT_FINDINGS[@]} == 1 && "${AUDIT_FINDINGS[0]}" == A$'\tkey\t'"$file"$'\t'"$other_fp；"* ]] ||
     fail 'expected just the other key in A'
+  [[ "${AUDIT_FINDINGS[0]}" == *'没有归属记录，请选择保留哪些；'*'；共 2 把；当前会话=未匹配' ]]
   session_key=''
   collect_security_audit
   [[ ${#AUDIT_FINDINGS[@]} == 3 ]]
   for fingerprint in "$current_fp" "$other_fp"; do
-    printf '%s\n' "${AUDIT_FINDINGS[@]}" | grep -F $'B\tkeys\t'"$file"$'\t'"$fingerprint；" |
-      grep -Fq '无法确定当前会话，只报告' ||
+    key_finding=$(printf '%s\n' "${AUDIT_FINDINGS[@]}" | grep -F $'B\tkeys\t'"$file"$'\t'"$fingerprint；没有归属记录；")
+    [[ "$key_finding" == *'；共 2 把；当前会话=无法确定，只报告' && "$key_finding" != *'请选择保留哪些'* &&
+       "$key_finding" != *'当前会话=未匹配'* ]] ||
       fail 'unknown session did not put an unrecorded key in B'
   done
   has_finding $'^B\tkeys\tsession\t' || fail 'unknown session notice missing'
@@ -535,7 +537,7 @@ audit_debian_package official || fail 'seven-space Debian origin at priority 100
   # shellcheck disable=SC2317
   dpkg-query() {
     if [[ "$1" == -W && "$2" == '-f=${binary:Package}\t${db:Status-Status}\t${Version}\n' ]]; then
-      printf '%s\tinstalled\t1.0\n' "linux-image-$fixture_release:amd64" removed-from-sources outdated vendor-only
+      printf '%s\tinstalled\t1.0\n' "linux-image-$fixture_release:amd64" removed-from-sources:amd64 removed-manual:i386 outdated vendor-only
       printf '%s\t%s\t1.0\n' "$fixture_meta" "$fixture_meta_status"
     else
       fixture_dpkg-query "$@"
@@ -551,29 +553,64 @@ audit_debian_package official || fail 'seven-space Debian origin at priority 100
     for package; do
       printf '%s:\n  Installed: 1.0\n' "${package%:amd64}"
       case "$package" in
-        removed-from-sources|linux-image-"$fixture_release:amd64") printf '  Candidate: (none)\n' ;;
+        removed-from-sources:amd64|removed-manual:i386|linux-image-"$fixture_release:amd64") printf '  Candidate: (none)\n' ;;
         outdated) printf '  Candidate: 2.0\n  Version table:\n     2.0 1001\n       1001 https://deb.debian.org/debian trixie/main amd64 Packages\n' ;;
         vendor-only) printf '  Candidate: 2.0\n  Version table:\n     2.0 500\n        500 https://vendor.invalid stable/main amd64 Packages\n' ;;
-        "$fixture_meta") printf '  Candidate: 1.0\n  Version table:\n *** 1.0 1001\n       1001 https://deb.debian.org/debian trixie/main amd64 Packages\n' ;;
+        "$fixture_meta")
+          case "$fixture_meta_policy" in
+            available) printf '  Candidate: 1.0\n  Version table:\n *** 1.0 1001\n       1001 https://deb.debian.org/debian trixie/main amd64 Packages\n' ;;
+            none) printf '  Candidate: (none)\n' ;;
+            empty) : ;;
+            failure) return 1 ;;
+          esac ;;
         *) fail "unexpected policy query for $package" ;;
       esac
     done
   }
+  # shellcheck disable=SC2317 # Called indirectly by collect_security_audit.
+  apt-mark() {
+    [[ $# == 1 && "$1" == showauto ]] || fail 'unexpected apt-mark call during audit'
+    printf 'showauto\n' >>"$work/showauto-calls"
+    printf '%s\n' removed-from-sources removed-manual
+    [[ "$fixture_showauto" != failure ]]
+  }
+  collect_package_hints() {
+    : >"$work/showauto-calls"
+    collect_security_audit
+    [[ $(cat "$work/showauto-calls") == showauto ]] || fail 'showauto must be called once per audit'
+    printf '%s\n' "${AUDIT_FINDINGS[@]}"
+  }
   fixture_release=6.1.0-44-cloud-amd64 fixture_meta=linux-image-cloud-amd64 fixture_meta_status=config-files
-  collect_security_audit
-  printf '%s\n' "${AUDIT_FINDINGS[@]}" >"$work/package-hints"
+  fixture_meta_policy=available fixture_showauto=success
+  collect_package_hints >"$work/package-hints"
   grep -Fx $'B\tpackage\t'"linux-image-$fixture_release:amd64"$'\t'"当前正在运行的内核，不能删除；系统里没有内核元包 $fixture_meta，大版本升级后内核拿不到更新：请运行 apt-get install $fixture_meta 后重启" "$work/package-hints"
-  grep -Fx $'B\tpackage\tremoved-from-sources\t当前软件源里已没有这个包（多为系统大版本升级后遗留的旧包），不需要可用 [7] 系统清理' "$work/package-hints"
+  grep -Fx $'B\tpackage\tremoved-from-sources:amd64\t当前软件源里已没有这个包（多为系统大版本升级后遗留的旧包），不需要可用 [7] 系统清理' "$work/package-hints"
+  grep -Fx $'B\tpackage\tremoved-manual:i386\t当前软件源里已没有这个包（多为系统大版本升级后遗留的旧包）；它是手动安装的，[7] 不会删，不需要可运行 apt-get remove removed-manual:i386' "$work/package-hints"
   grep -Fx $'B\tpackage\toutdated\t已安装版本不在当前软件源里，源里有 2.0：先运行 [6] 更新系统再看' "$work/package-hints"
   grep -Fx $'B\tpackage\tvendor-only\t本地缓存不能证明已安装版本来自 Debian 官方源（包括缓存缺失或旧版本），请核实' "$work/package-hints"
   (
     # shellcheck disable=SC2317 # Called indirectly by collect_security_audit.
     audit_preload_apt_policies() { return 1; }
-    collect_security_audit
-    printf '%s\n' "${AUDIT_FINDINGS[@]}"
+    collect_package_hints
   ) >"$work/per-package-hints"
   diff -u "$work/package-hints" "$work/per-package-hints"
+
+  fixture_showauto=failure
+  fixture_release=6.8.0-custom fixture_meta=linux-image-custom fixture_meta_status=config-files
+  for fixture_meta_policy in none empty failure; do
+    collect_package_hints >"$work/package-hints"
+    grep -Fx $'B\tpackage\t'"linux-image-$fixture_release:amd64"$'\t'"当前正在运行的内核，不能删除；系统里没有内核元包 $fixture_meta，当前软件源里也找不到它，请确认内核来源" "$work/package-hints"
+    grep -Fx $'B\tpackage\tremoved-manual:i386\t当前软件源里已没有这个包（多为系统大版本升级后遗留的旧包），不需要可用 [7] 系统清理' "$work/package-hints"
+    (
+      # shellcheck disable=SC2317 # Called indirectly by collect_security_audit.
+      audit_preload_apt_policies() { return 1; }
+      collect_package_hints
+    ) >"$work/per-package-hints"
+    diff -u "$work/package-hints" "$work/per-package-hints"
+  done
+
   fixture_release=6.12.118+deb13-amd64 fixture_meta=linux-image-amd64 fixture_meta_status=installed
+  fixture_meta_policy=available
   collect_security_audit
   printf '%s\n' "${AUDIT_FINDINGS[@]}" | grep -Fx $'B\tpackage\t'"linux-image-$fixture_release:amd64"$'\t当前正在运行的内核，不能删除'
 )

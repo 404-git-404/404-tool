@@ -27,7 +27,7 @@ unset -f dpkg
 
 # Both SmartDNS unholds remain best-effort when apt-mark reports a non-lock error.
 sed "s|/etc/apt/preferences.d|$TEST_TMP/apt/preferences.d|g" "$REPO_ROOT/debian-init.sh" >"$TEST_TMP/apt-installer"
-bash -s "$TEST_TMP" <<'TEST'
+bash -s "$TEST_TMP" 2>"$TEST_TMP/apt-mark.stderr" <<'TEST'
 work=$1
 source "$work/apt-installer"
 trap - EXIT ERR HUP INT TERM
@@ -48,6 +48,7 @@ configure_smartdns_apt_policy
 cmp "$work/apt-mark" <(printf 'unhold\nunhold\n')
 grep -Fxq 'Pin-Priority: -1' "$SMARTDNS_APT_PIN"
 TEST
+assert_eq 2 "$(grep -Fxc 'E: invalid operation' "$TEST_TMP/apt-mark.stderr")" 'both SmartDNS unholds expose stderr'
 
 # SmartDNS listens on IPv4 loopback only, in every mode, whether or not ::1 exists.
 for pair in auto:ipv4 auto:dual ipv4:ipv4 dual:dual; do

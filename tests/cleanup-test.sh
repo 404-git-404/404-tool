@@ -203,6 +203,7 @@ TEST
       -L:admin) echo /usr/sbin/fixture ;;
       -L:service) echo /usr/lib/systemd ;;
       -L:libaio1) printf '/usr/lib/libaio.so.1\n' ;;
+      -L:postgresql-common) printf '/usr/share/postgresql-common\n' ;;
       -L:python-fixture) printf '/etc/fixture.conf\n/var/lib/fixture\n/root/fixture\n/home/fixture\n' ;;
       --control-list:libaio1) printf 'md5sums\ntriggers\n' ;;
       --control-list:python-fixture) printf 'md5sums\nprerm\n' ;;
@@ -221,13 +222,21 @@ TEST
   for package in ifupdown2:amd64 network-manager cloud-guest-utils cloud-initramfs-fixture; do
     expect_protected "$package" '属于受保护类别'
   done
+  for package in zstd busybox-static dracut-core postgresql-15 tzdata shim-signed; do
+    expect_protected "$package" '属于受保护类别'
+  done
+  if ! cleanup_autoremove_safe postgresql-common; then
+    [[ "$CLEANUP_BLOCK_REASON" != '属于受保护类别' ]] || fail 'postgresql-common was blocked by name'
+  fi
   for package in admin service; do expect_protected "$package" '会向启动、内核模块、服务或系统管理目录安装文件'; done
 )
 
 for scenario in yes no all-protected partial collateral incomplete changed; do
   (
     trace="$test_dir/$scenario"
+    previews="$test_dir/$scenario-previews"
     : >"$trace"
+    : >"$previews"
     case "$scenario" in
       all-protected) proposed=(linux-image-6.12.1-amd64 openssh-server); allowed=() ;;
       partial|collateral|incomplete) proposed=(libaio1 ifupdown2 python-fixture); allowed=(libaio1 python-fixture) ;;
@@ -235,11 +244,13 @@ for scenario in yes no all-protected partial collateral incomplete changed; do
     esac
     apt-get() {
       local -a plan_packages
-      case "$2" in
-        autoremove) plan_packages=("${proposed[@]}") ;;
-        remove)
-          [[ "$1 $3" == '-s --' && "${*:4}" == "${allowed[*]}" && ${#allowed[@]} -gt 0 ]] || fail 'simulated the wrong subset'
-          plan_packages=("${@:4}")
+      case "$1 ${2:-}" in
+        '-s autoremove') plan_packages=("${proposed[@]}") ;;
+        '-s -o')
+          [[ "$3 $4 $5" == 'APT::Get::AutomaticRemove=false remove --' ]] || fail 'remove simulation must disable automatic removal'
+          [[ "${*:6}" == "${allowed[*]}" && ${#allowed[@]} -gt 0 ]] || fail 'simulated the wrong subset'
+          printf 'remove\n' >>"$previews"
+          plan_packages=("${@:6}")
           case "$scenario" in
             partial) plan_packages=(python-fixture libaio1) ;;
             collateral) plan_packages+=(ifupdown2) ;;
@@ -269,14 +280,15 @@ for scenario in yes no all-protected partial collateral incomplete changed; do
     cleanup_orphan_packages >"$test_dir/preview"
     for package in "${proposed[@]}"; do grep -Fxq "Remv $package [1]" "$test_dir/preview"; done
     case "$scenario" in
-      yes) [[ "$CLEANUP_RESULT" == '已清理 1 个' ]]; grep -Fxq removed "$trace" ;;
-      no) [[ "$CLEANUP_RESULT" == 用户跳过 ]]; [[ "$(cat "$trace")" == prompt ]] ;;
+      yes) [[ "$CLEANUP_RESULT" == '已清理 1 个' && $(wc -l <"$previews") == 2 ]]; grep -Fxq removed "$trace" ;;
+      no) [[ "$CLEANUP_RESULT" == 用户跳过 && $(wc -l <"$previews") == 1 ]]; [[ "$(cat "$trace")" == prompt ]] ;;
       all-protected) [[ "$CLEANUP_RESULT" == '跳过（全部 2 个候选都受保护）' && ! -s "$trace" ]] ;;
       partial)
         [[ "$CLEANUP_RESULT" == '已清理 2 个，受保护跳过 1 个' ]]; grep -Fxq removed "$trace"
         sed -n '/^以下包受保护，本次不删除：/,$p' "$test_dir/preview"
         grep -Fxq '  - ifupdown2（属于受保护类别）' "$test_dir/preview"
         grep -Fxq '将删除 2 个无用软件包：' "$test_dir/preview"
+        grep -Fxq '提示：APT 看不到包管理器之外的程序（/usr/local、自建 venv 等）；若它们还在用上面的旧库或旧 Python，请选「否」' "$test_dir/preview"
         printf '%s\n' "$CLEANUP_RESULT" ;;
       collateral|incomplete) [[ "$CLEANUP_RESULT" == '跳过（只删除未受保护的包时，APT 计划会连带其他包）' && ! -s "$trace" ]] ;;
       changed) [[ "$CLEANUP_RESULT" == 失败* && "$(cat "$trace")" == prompt ]] ;;
