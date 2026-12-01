@@ -1092,9 +1092,28 @@ for v6_sh in "${v6_shells[@]}"; do
     [[ "$out" == "404-reinstall: late: failed to add noarp to $nroot/etc/dhcpcd.conf"$'\nrc=0' ]] || fail "$v6_sh: noarp write failure output: $out"
     [[ "$(cat "$nroot/etc/dhcpcd.conf")" == hostname ]] || fail "$v6_sh: noarp write failure changed dhcpcd.conf"
     chmod 0644 -- "$nroot/etc/dhcpcd.conf"
+    # Read failure (writable, not readable): logged, rc 0, nothing appended.
+    printf 'hostname\nnoarp\n' >"$nroot/etc/dhcpcd.conf"
+    cp -- "$nroot/etc/dhcpcd.conf" "$nroot/before"
+    chmod 0200 -- "$nroot/etc/dhcpcd.conf"
+    out=$(PATH="$fake:$PATH" FAKE_SYSLOG="$work/syslog" "$v6_sh" "$work/noarp.sh" "$nroot" 2>&1) || { chmod 0644 -- "$nroot/etc/dhcpcd.conf"; fail "$v6_sh: noarp read failure exited: $out"; }
+    chmod 0644 -- "$nroot/etc/dhcpcd.conf"
+    [[ "$out" == "404-reinstall: late: cannot read $nroot/etc/dhcpcd.conf, noarp not added"$'\nrc=0' ]] || fail "$v6_sh: noarp read failure output: $out"
+    cmp -s -- "$nroot/before" "$nroot/etc/dhcpcd.conf" || fail "$v6_sh: noarp read failure changed dhcpcd.conf: $(cat "$nroot/etc/dhcpcd.conf")"
   else
-    printf 'note: running as root, read-only dhcpcd.conf case skipped\n'
+    printf 'note: running as root, read-only and unreadable dhcpcd.conf cases skipped\n'
   fi
+done
+# late.sh's log_msg never fails: with stdout on a full device the next statement still runs.
+{
+  printf 'set -eu\n'
+  late_fn log_msg
+  printf 'log_msg "to a full device" >/dev/full\necho "after rc=$?"\n'
+} >"$work/late-log.sh"
+grep -Fxq 'log_msg() {' "$work/late-log.sh" || fail 'log_msg not found in late.sh'
+for v6_sh in "${v6_shells[@]}"; do
+  out=$(PATH="$fake:$PATH" FAKE_SYSLOG="$work/syslog" "$v6_sh" "$work/late-log.sh" 2>/dev/null) || fail "$v6_sh: late.sh log_msg on /dev/full stopped the script"
+  [[ "$out" == 'after rc=0' ]] || fail "$v6_sh: late.sh log_msg on /dev/full: $out"
 done
 # Generated late.sh: called only for a DHCP IPv4, right after the interfaces file is written, and
 # the dump shows the noarp lines for DHCP only.
@@ -1768,6 +1787,27 @@ if grep -Fq '已取消，未做任何修改' "$work/last.out"; then fail 'mismat
 if grep -Fq '输错将取消' "$work/tty" "$work/last.out"; then fail 'old cancel hint still shown'; fi
 : >"$work/tty"
 
+# The echo counts characters, not bytes: 65 multibyte characters show as 64 whole ones; a UTF-8
+# control (U+0085) is removed; invalid UTF-8 bytes neither break the flow nor reach the echo.
+wide_host=$(printf '界%.0s' {1..65})
+expect_ok 'hostname: echo of UTF-8 input' t_confirm "$wide_host" $'a\xc2\x85b' $'x\xff\xfey' 'vps-test' '2345'
+for line in \
+  "[WARN] 输入的「$(printf '界%.0s' {1..64})」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出" \
+  '[WARN] 输入的「ab」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出' \
+  '[WARN] 输入的「xy」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出'; do
+  grep -Fxq -- "$line" "$work/last.out" || fail "UTF-8 mismatch warning: $line"
+done
+grep '不一致（区分大小写）' "$work/last.out" >"$work/utf8.warn" || true
+[[ "$(wc -l <"$work/utf8.warn")" == 3 ]] || fail 'UTF-8 mismatch warning count'
+iconv -f UTF-8 -t UTF-8 "$work/utf8.warn" >/dev/null 2>&1 || fail 'UTF-8 mismatch warning is not valid UTF-8'
+[[ "$(grep -Fxc -- "$hostname_prompt" "$work/paste.prompts")" == 4 ]] || fail 'UTF-8 mismatch not asked again'
+grep -Fq '主机名确认通过' "$work/last.out" || fail 'hostname not confirmed after UTF-8 mismatches'
+# The comparison still uses the raw input: a hostname with a control character inside is no match.
+expect_ok 'hostname: control character inside is no match' t_confirm $'vps\xc2\x85-test' 'vps-test' '2345'
+grep -Fxq '[WARN] 输入的「vps-test」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出' "$work/last.out" ||
+  fail 'control character inside the hostname accepted'
+: >"$work/tty"
+
 # Both confirmation prompts are styled as warnings (whole line bold yellow when colored).
 t_confirm_style() {
   use_host
@@ -1789,7 +1829,7 @@ password_box=(
   '请现在保存 root 密码'
   'root 密码：FixturePassword12345'
   '仅用于 VNC 控制台登录；重装后商家面板显示的旧密码会失效'
-  '复制保存好后，输入密码的最后 4 位继续（区分大小写；Ctrl+C 退出，未做任何修改）'
+  '复制保存好后，输入密码的最后 4 位继续（区分大小写；Ctrl+C 退出，不会开始重装）'
 )
 prev=$(grep -Fn '主机名确认通过' "$work/last.out" | head -n 1 | cut -d: -f1)
 [[ -n "$prev" ]] || fail 'hostname not confirmed before the password box'
@@ -1862,6 +1902,69 @@ grep -Fxq "[INFO] $unknown_line" "$work/last.out" || fail 'session key not liste
 expect_ok 'keys: session key only on a restricted line keeps all' t_select "$pub_sha" -1 "$second_pub" "restrict $pub" --
 grep -Fxq "[INFO] $unknown_line" "$work/last.out" || fail 'restricted session key: log line'
 grep -Fxq 'keys=2 pasted=-1 deselected=0 opts=false true session='"$pub_sha" "$work/last.out" || fail 'restricted session key state'
+# Any option on the only session line (expiry-time= here) is enough to keep everything: options
+# are not judged one by one.
+expect_ok 'keys: session key only with expiry-time= keeps all' t_select "$pub_sha" -1 "expiry-time=\"20990101\" $pub" "$second_pub" --
+grep -Fxq "[INFO] $unknown_line" "$work/last.out" || fail 'expiry-time session key: log line'
+grep -Fxq 'keys=2 pasted=-1 deselected=0 opts=true false session='"$pub_sha" "$work/last.out" || fail 'expiry-time session key state'
+if grep -Fq '现有公钥' "$work/last.out"; then fail 'expiry-time session key: list shown'; fi
+[[ ! -s "$work/paste.prompts" ]] || fail 'expiry-time session key: asked'
+# A from= line plus a plain line of the same key: asked, and both lines stay.
+expect_ok 'keys: session key with from= and a plain copy is asked' t_select "$pub_sha" -1 "from=\"198.51.100.0/24\" $pub" "$second_pub" "$pub" -- '1' '3' '2'
+[[ "$(awk '/现有公钥/ {b=1} /重装摘要/ {b=0} b && /（当前会话，不能去掉）/ {c++} END {print c+0}' "$work/last.out")" == 2 ]] || fail 'from= case: session marker count'
+grep -Fxq '[WARN] 第 1 把是当前会话使用的钥匙，不能去掉。' "$work/last.out" || fail 'from= copy of the session key removable'
+grep -Fxq '[WARN] 第 3 把是当前会话使用的钥匙，不能去掉。' "$work/last.out" || fail 'plain copy of the session key removable'
+[[ "$(cat "$work/select.written")" == "from=\"198.51.100.0/24\" $pub"$'\n'"$pub" ]] || fail 'from= case: written authorized_keys'
+# The usual case: the session key on a plain line is asked.
+expect_ok 'keys: plain session key is asked' t_select "$pub_sha" -1 "$pub" "$second_pub" -- ''
+grep -Fq '现有公钥' "$work/last.out" || fail 'plain session key: list not shown'
+[[ "$(cat "$work/paste.prompts")" == "$keys_prompt" ]] || fail 'plain session key: not asked once'
+if grep -Fq '无法确定当前会话' "$work/last.out"; then fail 'plain session key: unknown log shown'; fi
+
+# The real audit_session_key with ps, journalctl and SSH_CONNECTION replaced: asked only when an
+# sshd / sshd-session ancestor logged exactly one key for this connection.
+second_sha=$(fp_field "$second_fp")
+t_session() {
+  local scenario=$1
+  shift
+  eval "$(sed -n '/^audit_session_key() {/,/^}/p' "$work/installer")"
+  SSH_CONNECTION='192.0.2.7 50000 203.0.113.10 22'
+  declare -gA FAKE_PS_COMM=([$PPID]=bash [4242]=sshd [4241]=sshd) FAKE_PS_PPID=([$PPID]=4242 [4242]=1 [4241]=1)
+  case "$scenario" in
+    sshd-session) FAKE_PS_COMM[4242]=sshd-session FAKE_PS_PPID[4242]=4241 ;;
+    no-sshd) FAKE_PS_COMM[4242]=bash ;;
+    gone) unset 'FAKE_PS_COMM[4242]' 'FAKE_PS_PPID[4242]' ;;
+  esac
+  ps() {
+    [[ "$1" == -o && "$3" == -p ]] || return 1
+    [[ -n "${FAKE_PS_COMM[$4]+x}" ]] || return 1
+    case "$2" in
+      comm=) printf '%s\n' "${FAKE_PS_COMM[$4]}" ;;
+      ppid=) printf ' %s\n' "${FAKE_PS_PPID[$4]}" ;;
+      lstart=) printf 'Mon Nov 30 10:00:00 2026\n' ;;
+      *) return 1 ;;
+    esac
+  }
+  journalctl() {
+    [[ "$scenario" != journal-fail ]] || return 1
+    [[ "${*: -1}" == _PID=4242 ]] || return 0
+    printf 'Accepted publickey for root from 192.0.2.7 port 50000 ssh2: ED25519 %s\n' "$pub_sha"
+    printf 'Accepted publickey for root from 192.0.2.8 port 50000 ssh2: ED25519 %s\n' "$second_sha"
+    if [[ "$scenario" == many ]]; then printf 'Accepted publickey for root from 192.0.2.7 port 50000 ssh2: ED25519 %s\n' "$second_sha"; fi
+  }
+  t_select '' "$@"
+}
+for scenario in sshd sshd-session; do
+  expect_ok "keys: real session lookup ($scenario) is asked" t_session "$scenario" -1 "$pub" "$second_pub" -- '1' '2'
+  grep -Fxq "keys=1 pasted=-1 deselected=1 opts=false session=$pub_sha" "$work/last.out" || fail "$scenario: state"
+  grep -Fxq '[WARN] 第 1 把是当前会话使用的钥匙，不能去掉。' "$work/last.out" || fail "$scenario: session key removable"
+done
+for scenario in no-sshd gone journal-fail many; do
+  expect_ok "keys: real session lookup ($scenario) keeps all" t_session "$scenario" -1 "$pub" "$second_pub" --
+  grep -Fxq "[INFO] $unknown_line" "$work/last.out" || fail "$scenario: log line"
+  grep -Fxq 'keys=2 pasted=-1 deselected=0 opts=false false session=' "$work/last.out" || fail "$scenario: state"
+  [[ ! -s "$work/paste.prompts" ]] || fail "$scenario: asked"
+done
 
 # Invalid answers and the session key are refused and asked again; then two keys are left out.
 expect_ok 'keys: refusals, then two keys left out' t_select "$pub_sha" -1 "$pub" "$second_pub" "restrict $paste_pub" -- \
@@ -1900,6 +2003,15 @@ expect_ok 'keys: pasted index follows a removal' t_select "$pub_sha" 2 "$pub" "$
 grep -Fxq "keys=2 pasted=1 deselected=1 opts=false false session=$pub_sha" "$work/last.out" || fail 'pasted index not moved'
 awk -v s="[2] ${paste_fp}（当场粘贴）" '/重装摘要/ {b=1} b && index($0, s) {f=1} END {exit !f}' "$work/last.out" || fail 'summary pasted marker after the move'
 [[ "$(cat "$work/select.written")" == "$pub"$'\n'"$paste_pub" ]] || fail 'pasted index case: written authorized_keys'
+# The pasted key first, a later line removed: its index stays.
+expect_ok 'keys: pasted index before a removal stays' t_select "$pub_sha" 0 "$paste_pub" "$pub" "$second_pub" -- '3'
+grep -Fxq "keys=2 pasted=0 deselected=1 opts=false false session=$pub_sha" "$work/last.out" || fail 'pasted index moved by a later removal'
+awk -v s="[1] ${paste_fp}（当场粘贴）" '/重装摘要/ {b=1} b && index($0, s) {f=1} END {exit !f}' "$work/last.out" || fail 'summary pasted marker before a removal'
+[[ "$(cat "$work/select.written")" == "$paste_pub"$'\n'"$pub" ]] || fail 'pasted first case: written authorized_keys'
+# Full-width comma and full-width space are not separators: asked again.
+expect_ok 'keys: full-width separators asked again' t_select "$pub_sha" -1 "$pub" "$second_pub" "$paste_pub" -- '2，3' '2　3' '2 3'
+[[ "$(grep -Fxc '[WARN] 请输入 1～3 之间的编号，用空格分隔、不要重复；直接回车 = 全部保留。' "$work/last.out")" == 2 ]] || fail 'full-width separators not refused'
+grep -Fxq "keys=1 pasted=-1 deselected=2 opts=false session=$pub_sha" "$work/last.out" || fail 'state after full-width separators'
 
 # Every line with the session key's fingerprint stays, restricted copies included.
 expect_ok 'keys: every line of the session key is protected' t_select "$pub_sha" -1 "$pub" "$second_pub" "command=\"/bin/false\" $pub" -- '3' '2'

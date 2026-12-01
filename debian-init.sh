@@ -6657,7 +6657,8 @@ reinstall_fp_field() {
 
 # Let the user leave keys out of the new system's authorized_keys. Only asked when there is more
 # than one key and the key this SSH session logged in with is known and matches at least one line
-# that can log in to the new system; every line with that fingerprint stays. Anything else keeps
+# that can log in to the new system and carries no options at all (expiry-time=, from= and the like
+# are not judged one by one); every line with that fingerprint stays. Anything else keeps
 # every key. Only the arrays change: nothing on this machine is written.
 reinstall_select_keys() {
   local n=${#REINSTALL_KEYS[@]} answer='' tok bad k i loginable=false
@@ -6671,7 +6672,7 @@ reinstall_select_keys() {
     protected[i]=false
     if [[ -n "$REINSTALL_SESSION_FP" && "$(reinstall_fp_field "${REINSTALL_KEY_FPS[i]}")" == "$REINSTALL_SESSION_FP" ]]; then
       protected[i]=true
-      if reinstall_key_loginable "${REINSTALL_KEYS[i]}"; then loginable=true; fi
+      if reinstall_key_loginable "${REINSTALL_KEYS[i]}" && [[ "${REINSTALL_KEY_HAS_OPTS[i]:-false}" != true ]]; then loginable=true; fi
     fi
   done
   if [[ "$loginable" != true ]]; then
@@ -6731,7 +6732,7 @@ reinstall_confirm_password() {
   ui_box_top '请现在保存 root 密码'
   ui_box_line "root 密码：$REINSTALL_ROOT_PASS" "root 密码：${C_BOLD}${C_YELLOW}${REINSTALL_ROOT_PASS}${C_RESET}"
   ui_box_line '仅用于 VNC 控制台登录；重装后商家面板显示的旧密码会失效'
-  ui_box_line '复制保存好后，输入密码的最后 4 位继续（区分大小写；Ctrl+C 退出，未做任何修改）'
+  ui_box_line '复制保存好后，输入密码的最后 4 位继续（区分大小写；Ctrl+C 退出，不会开始重装）'
   ui_box_bottom
   while true; do
     answer=''
@@ -6741,6 +6742,14 @@ reinstall_confirm_password() {
     if [[ "$answer" == "$tail" ]]; then return 0; fi
     warn '与密码最后 4 位不一致，请对照上面的密码重新输入。'
   done
+}
+
+# The input echoed back in a warning: unprintable characters removed, cut to 64 characters. Only
+# here UTF-8 is used, so multibyte characters count whole and C1 controls are removed as well.
+reinstall_shown_input() {
+  local LC_ALL=C.UTF-8 s=$1
+  s=${s//[![:print:]]/}
+  printf '%s' "${s:0:64}"
 }
 
 # Nothing has been changed yet: a wrong hostname only asks again; Ctrl+C goes through the usual
@@ -6761,8 +6770,8 @@ reinstall_confirm() {
       continue
     fi
     if [[ "$answer" == "$REINSTALL_HOST" ]]; then break; fi
-    shown=${answer//[[:cntrl:]]/}
-    warn "输入的「${shown:0:64}」与主机名 $REINSTALL_HOST 不一致（区分大小写），请重新输入，或 Ctrl+C 退出"
+    shown=$(reinstall_shown_input "$answer")
+    warn "输入的「${shown}」与主机名 $REINSTALL_HOST 不一致（区分大小写），请重新输入，或 Ctrl+C 退出"
   done
   log '主机名确认通过。'
   reinstall_confirm_password
@@ -7108,8 +7117,14 @@ ensure_dhcpcd_noarp() {
         log_msg "late: $dn_conf not found, noarp not added"
         return 0
     fi
-    if grep -Eq '^[[:space:]]*noarp[[:space:]]*$' "$dn_conf" 2>/dev/null; then
+    dn_rc=0
+    grep -Eq '^[[:space:]]*noarp[[:space:]]*$' "$dn_conf" 2>/dev/null || dn_rc=$?
+    if [ "$dn_rc" -eq 0 ]; then
         log_msg "late: dhcpcd noarp already present"
+        return 0
+    fi
+    if [ "$dn_rc" -ne 1 ]; then
+        log_msg "late: cannot read $dn_conf, noarp not added"
         return 0
     fi
     if ! (printf '\n# Added by 404-vps-tools [9]: the provider may answer ARP for the leased address (proxy ARP);\n# dhcpcd'\''s address conflict check would then drop the lease in a loop.\nnoarp\n' >> "$dn_conf") 2>/dev/null; then
@@ -7253,9 +7268,10 @@ set -eu
 # shellcheck source=/dev/null
 . /404/net.env
 
+# Logging must never stop late.sh (set -e): a failed write is ignored.
 log_msg() {
     logger -t 404-reinstall "$*" || true
-    printf '404-reinstall: %s\n' "$*"
+    printf '404-reinstall: %s\n' "$*" || true
 }
 
 EOF
