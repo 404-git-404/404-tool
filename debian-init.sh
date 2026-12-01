@@ -626,6 +626,8 @@ cleanup() {
   fi
   restore_attrs
   [[ -z "$TMP_DIR" || ! -d "$TMP_DIR" ]] || rm -rf -- "$TMP_DIR"
+  if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then rmdir -- "$BACKUP_DIR" 2>/dev/null || true; fi
+  if [[ -d "$BACKUP_ROOT" ]]; then rmdir -- "$BACKUP_ROOT" 2>/dev/null || true; fi
   trap - EXIT
   exit "$rc"
 }
@@ -896,6 +898,43 @@ show_apt_holders() {
     $3=="/var/lib/dpkg/lock" || $3=="/var/lib/dpkg/lock-frontend" ||
     $3=="/var/cache/apt/archives/lock" || $3=="/var/lib/apt/lists/lock" {print}
   ' || true
+}
+
+apt_mark_retry() {
+  local start=$SECONDS error status remaining delay waited=false
+  local lock_error='Could not get lock|Unable to acquire the dpkg frontend lock|Unable to lock the administration directory|is another process using it'
+  while true; do
+    # Capture only stderr. The final dot preserves its trailing newlines.
+    if error=$(
+      status=0
+      apt-mark "$@" 2>&1 >&3 || status=$?
+      printf '.'
+      exit "$status"
+    ); then
+      printf '%s' "${error%.}" >&2
+      if [[ "$waited" == true ]]; then log "apt-mark 已等待 $((SECONDS - start)) 秒。" >&2; fi
+      return 0
+    else
+      status=$?
+    fi
+    if [[ ! "$error" =~ $lock_error ]]; then
+      printf '%s' "${error%.}" >&2
+      return "$status"
+    fi
+    if [[ "$waited" == false ]]; then
+      log 'apt-mark 等待 APT/dpkg 锁…' >&2
+      show_apt_holders >&2
+      waited=true
+    fi
+    remaining=$((APT_WAIT_MAX - (SECONDS - start)))
+    if (( remaining <= 0 )); then
+      printf '%s' "${error%.}" >&2
+      return "$status"
+    fi
+    delay=2
+    if (( remaining < delay )); then delay=$remaining; fi
+    sleep "$delay"
+  done 3>&1
 }
 
 wait_for_package_manager() {
@@ -1257,7 +1296,7 @@ collect_network_choice() {
 
 restore_ssh_package_holds() {
   (( ${#SSH_TEMP_HOLDS[@]} )) || return 0
-  if apt-mark unhold "${SSH_TEMP_HOLDS[@]}" >/dev/null; then
+  if apt_mark_retry unhold "${SSH_TEMP_HOLDS[@]}" >/dev/null; then
     SSH_TEMP_HOLDS=()
   else
     warn "无法恢复临时包 hold：${SSH_TEMP_HOLDS[*]}"
@@ -1267,7 +1306,7 @@ restore_ssh_package_holds() {
 
 restore_update_package_holds() {
   (( ${#UPDATE_TEMP_HOLDS[@]} )) || return 0
-  if apt-mark unhold "${UPDATE_TEMP_HOLDS[@]}" >/dev/null; then
+  if apt_mark_retry unhold "${UPDATE_TEMP_HOLDS[@]}" >/dev/null; then
     UPDATE_TEMP_HOLDS=()
   else
     warn "无法恢复临时包 hold：${UPDATE_TEMP_HOLDS[*]}"
@@ -1286,7 +1325,7 @@ update_system() {
       installed=$(dpkg-query -W -f='${db:Status-Status}' "$package" 2>/dev/null || true)
       if [[ "$installed" == installed ]] && ! grep -Fxq "$package" <<<"$held"; then
         SSH_TEMP_HOLDS+=("$package")
-        apt-mark hold "$package" >/dev/null
+        apt_mark_retry hold "$package" >/dev/null
       fi
     done
   fi
@@ -1297,7 +1336,7 @@ update_system() {
       if [[ "$installed" == installed ]] && ! grep -Fxq "$package" <<<"$held"; then
         # Track before mutation so ERR/signal/EXIT can always restore the hold.
         UPDATE_TEMP_HOLDS+=("$package")
-        apt-mark hold "$package" >/dev/null
+        apt_mark_retry hold "$package" >/dev/null
         log "full-upgrade 前临时 hold $package，避免非预期升级。"
       fi
     done
@@ -3098,7 +3137,7 @@ install_smartdns_package() {
     current_text=$(smartdns -v 2>/dev/null | awk 'NF{print; exit}' || true)
     current=$(awk '{print $2}' <<<"$current_text")
   fi
-  apt-mark unhold smartdns >/dev/null 2>&1 || true
+  apt_mark_retry unhold smartdns >/dev/null 2>&1 || true
   if [[ "$current" == "$SMARTDNS_VERSION" ]]; then
     log "SmartDNS 已是目标版本：$current；跳过安装。"
     return 0
@@ -3143,7 +3182,7 @@ Package: smartdns
 Pin: release o=Debian
 Pin-Priority: -1
 EOF
-  apt-mark unhold smartdns >/dev/null 2>&1 || true
+  apt_mark_retry unhold smartdns >/dev/null 2>&1 || true
   log "SmartDNS APT policy 已设置：当前 $installed_version；不使用永久 apt-mark hold。"
 }
 
@@ -4336,6 +4375,13 @@ audit_debian_official_sources() {
   '
 }
 
+audit_debian_version() {
+  audit_apt_version_sources "$1" "$2" | awk -v sources="$3" '
+    BEGIN {n=split(sources,s,"\n"); for(i=1;i<=n;i++) official[s[i]]=1}
+    {sub(/^[ ]*-?[0-9]+[ ]+/,""); if(official[$0]) ok=1}
+    END {exit !ok}'
+}
+
 audit_debian_package() {
   # Require the *installed version* to have an official origin in the local APT cache.
   # No network access. Unknown/obsolete versions are intentionally reported for review.
@@ -4347,10 +4393,7 @@ audit_debian_package() {
   else
     sources=$AUDIT_DEBIAN_SOURCES
   fi
-  audit_apt_version_sources "$version" "$policy" | awk -v sources="$sources" '
-    BEGIN {n=split(sources,s,"\n"); for(i=1;i<=n;i++) official[s[i]]=1}
-    {sub(/^[ ]*-?[0-9]+[ ]+/,""); if(official[$0]) ok=1}
-    END {exit !ok}'
+  audit_debian_version "$version" "$policy" "$sources"
 }
 
 audit_singbox_sagernet_origin() {
@@ -4421,7 +4464,7 @@ audit_regular_key_path() {
 }
 
 audit_keys() {
-  local file line fp comment recorded count owner mode
+  local file line fp comment recorded count owner mode detail
   for file in "$AUDIT_ROOT"/root/.ssh/authorized_keys "$AUDIT_ROOT"/home/*/.ssh/authorized_keys; do
     [[ -e "$file" || -L "$file" ]] || continue
     if ! audit_regular_key_path "$file"; then audit_add B keys "$file" '路径不是普通文件或含软链接，只报告'; continue; fi
@@ -4437,9 +4480,15 @@ audit_keys() {
     while IFS= read -r line || [[ -n "$line" ]]; do
       fp=$(ssh_public_key_fingerprints < <(printf '%s\n' "$line")) || continue
       [[ -n "$fp" ]] || continue
+      [[ -z "$AUDIT_SESSION_KEY" || "$fp" != "$AUDIT_SESSION_KEY" ]] || continue
       comment=$(ssh-keygen -l -f /dev/stdin < <(printf '%s\n' "$line") 2>/dev/null || printf '%s' "$line")
       if [[ -n "$recorded" ]] && grep -Fxq "$fp" < <(printf '%s\n' "$recorded"); then continue; fi
-      audit_add A key "$file" "$fp；$([[ -n "$recorded" ]] && echo '不是你提供的' || echo '没有归属记录，请选择保留哪些')；$comment；共 $count 把；当前会话=$([[ "$fp" == "$AUDIT_SESSION_KEY" ]] && echo 是 || echo 未匹配)"
+      detail="$fp；$([[ -n "$recorded" ]] && echo '不是你提供的' || echo '没有归属记录，请选择保留哪些')；$comment；共 $count 把；当前会话=未匹配"
+      if [[ -n "$AUDIT_SESSION_KEY" ]]; then
+        audit_add A key "$file" "$detail"
+      else
+        audit_add B keys "$file" "$detail；无法确定当前会话，只报告"
+      fi
     done <"$file"
   done
 }
@@ -4630,6 +4679,7 @@ collect_security_audit() {
   AUDIT_APT_SOURCES=$(audit_apt_policy || true)
   local file package status unit path uid user effective command keys listener local_address pid exe cloud_detail exim4_found=false key_ok=true key_path
   local arch version audit_cache_mode=batched
+  local release flavour meta policy candidate package_detail
   local AUDIT_DEBIAN_SOURCES
   AUDIT_DEBIAN_SOURCES=$(audit_debian_official_sources)
   local -a key_paths=() installed_packages=()
@@ -4665,6 +4715,7 @@ collect_security_audit() {
   fi
   [[ $(qemu_guest_agent_status) != installed ]] || audit_add A qga qemu-guest-agent '面板通信助手，可复用现有安全卸载流程'
   audit_agents "${installed_packages[@]}"
+  release=$(uname -r) || release=''
   for package in "${installed_packages[@]}"; do
     case "${package%%:*}" in exim4|exim4-*) exim4_found=true ;; esac
     if audit_debian_package "$package"; then continue; fi
@@ -4674,7 +4725,24 @@ collect_security_audit() {
     elif [[ "$package" == smartdns ]] && audit_smartdns_tool_origin; then
       continue
     else
-      audit_add B package "$package" '本地缓存不能证明已安装版本来自 Debian 官方源（包括缓存缺失或旧版本），请核实'
+      package_detail='本地缓存不能证明已安装版本来自 Debian 官方源（包括缓存缺失或旧版本），请核实'
+      if [[ -n "$release" && "${package%%:*}" == "linux-image-$release" ]]; then
+        package_detail='当前正在运行的内核，不能删除'
+        flavour=${release##*[0-9]-}
+        meta=linux-image-$flavour
+        if [[ -z "${AUDIT_PACKAGE_VERSIONS[$meta]-}" ]]; then
+          package_detail+="；系统里没有内核元包 $meta，大版本升级后内核拿不到更新：请运行 apt-get install $meta 后重启"
+        fi
+      elif audit_read_package_policy "$package" policy; then
+        candidate=$(awk '$1 == "Candidate:" {print $2; exit}' <<<"$policy")
+        if [[ "$candidate" == '(none)' ]]; then
+          package_detail='当前软件源里已没有这个包（多为系统大版本升级后遗留的旧包），不需要可用 [7] 系统清理'
+        elif [[ -n "$candidate" && "$candidate" != "${AUDIT_PACKAGE_VERSIONS[$package]}" ]] &&
+             audit_debian_version "$candidate" "$policy" "$AUDIT_DEBIAN_SOURCES"; then
+          package_detail="已安装版本不在当前软件源里，源里有 $candidate：先运行 [6] 更新系统再看"
+        fi
+      fi
+      audit_add B package "$package" "$package_detail"
     fi
   done
   if [[ "$exim4_found" == true ]]; then
@@ -5477,18 +5545,32 @@ cleanup_apt_plan() {
 }
 
 cleanup_autoremove_safe() {
-  local package=$1 metadata files scripts
-  # Limit automatic orphan removal to optional libraries and development
-  # packages. Treat unknown metadata, critical paths and maintainer hooks as unsafe.
-  metadata=$(dpkg-query -W -f='${db:Status-Status}|${Essential}|${Protected}|${Priority}|${Section}' -- "$package") || return 1
-  [[ "$metadata" =~ ^installed\|(no)?\|(no)?\|(optional|extra)\|([^|]+/)?(libs|oldlibs|libdevel)$ ]] || return 1
+  local package=$1 metadata files
+  CLEANUP_BLOCK_REASON=''
+  if ! metadata=$(dpkg-query -W -f='${db:Status-Status}|${Essential}|${Protected}' -- "$package") ||
+     [[ ! "$metadata" =~ ^[a-z-]+\|(yes|no)?\|(yes|no)?$ ]]; then
+    CLEANUP_BLOCK_REASON='无法读取包信息'
+    return 1
+  fi
+  if [[ ! "$metadata" =~ ^installed\|(no)?\|(no)?$ ]]; then
+    CLEANUP_BLOCK_REASON='Essential/Protected 包'
+    return 1
+  fi
+  # The existing *initramfs* protection also covers cloud-initramfs-*.
   case "${package%%:*}" in
-    linux-*|kernel-*|kmod|grub*|*initramfs*|*systemd*|*pam*|*nss*|*ssh*|*smartdns*|*sing-box*|*fail2ban*|*nft*|*iptables*|*ufw*) return 1 ;;
+    linux-*|kernel-*|kmod|grub*|*initramfs*|*systemd*|*pam*|*nss*|*ssh*|*smartdns*|*sing-box*|*fail2ban*|*nft*|*iptables*|*ufw*|\
+    ifupdown|ifupdown2|isc-dhcp-client|isc-dhcp-common|dhcpcd|dhcpcd-base|dhcpcd5|udhcpc|netplan.io|network-manager|cloud-init|cloud-guest-utils|openresolv|resolvconf|ifenslave|vlan|bridge-utils)
+      CLEANUP_BLOCK_REASON='属于受保护类别'
+      return 1 ;;
   esac
-  files=$(dpkg-query -L -- "$package") || return 1
-  if grep -Eq '^/(boot|etc|var|root|home|sbin|usr/sbin)(/|$)|^/(usr/)?lib/(systemd|modules|udev|firmware)/' <<<"$files"; then return 1; fi
-  scripts=$(dpkg-query --control-list "$package") || return 1
-  ! grep -Exq 'prerm|postrm|triggers' <<<"$scripts"
+  if ! files=$(dpkg-query -L -- "$package"); then
+    CLEANUP_BLOCK_REASON='无法读取包信息'
+    return 1
+  fi
+  if grep -Eq '^/boot(/|$)|^/(usr/)?lib/(systemd|modules|udev|firmware)(/|$)|^/(usr/)?sbin(/|$)' <<<"$files"; then
+    CLEANUP_BLOCK_REASON='会向启动、内核模块、服务或系统管理目录安装文件'
+    return 1
+  fi
 }
 
 cleanup_remove_packages() {
@@ -5532,8 +5614,8 @@ cleanup_remove_packages() {
 }
 
 cleanup_orphan_packages() {
-  local plan candidates package versions audit
-  local -a packages
+  local plan candidates package versions audit actual
+  local -a packages=() protected=()
   CLEANUP_RESULT='跳过（缺少 APT 或 dpkg 工具）'
   command -v apt-get >/dev/null && command -v apt-mark >/dev/null && command -v dpkg >/dev/null && command -v dpkg-query >/dev/null || return 0
   audit=$(dpkg --audit) && [[ -z "$audit" ]] || { CLEANUP_RESULT='跳过（dpkg 状态异常）'; return; }
@@ -5542,26 +5624,51 @@ cleanup_orphan_packages() {
   printf '\nAPT autoremove 完整预览\n%s\n' "$plan"
   candidates=$(cleanup_apt_plan "$plan") || return 0
   if [[ -z "$candidates" ]]; then CLEANUP_RESULT='无候选'; return; fi
-  mapfile -t packages <<<"$candidates"
-  for package in "${packages[@]}"; do
-    if ! cleanup_autoremove_safe "$package"; then
-      CLEANUP_RESULT="跳过（计划含受保护或无法安全确认的包 $package）"
-      return
+  while IFS= read -r package; do
+    if cleanup_autoremove_safe "$package"; then
+      packages+=("$package")
+    else
+      protected+=("$package（$CLEANUP_BLOCK_REASON）")
     fi
-  done
+  done <<<"$candidates"
+  if (( ${#protected[@]} )); then
+    printf '以下包受保护，本次不删除：\n'
+    printf '  - %s\n' "${protected[@]}"
+  fi
+  if (( ${#packages[@]} == 0 )); then
+    CLEANUP_RESULT="跳过（全部 ${#protected[@]} 个候选都受保护）"
+    return
+  fi
+  if ! plan=$(apt-get -s remove -- "${packages[@]}") || ! actual=$(cleanup_apt_plan "$plan") ||
+     [[ "$(sort <<<"$actual")" != "$(printf '%s\n' "${packages[@]}" | sort)" ]]; then
+    CLEANUP_RESULT='跳过（只删除未受保护的包时，APT 计划会连带其他包）'
+    return
+  fi
   versions=$(dpkg-query -W -- "${packages[@]}") || return 0
+  printf '将删除 %s 个无用软件包：\n' "${#packages[@]}"
+  printf '  - %s\n' "${packages[@]}"
   cleanup_remove_packages 无用软件包 "$versions" "${packages[@]}"
+  if [[ "$CLEANUP_RESULT" == 已清理 ]]; then
+    CLEANUP_RESULT="已清理 ${#packages[@]} 个"
+    if (( ${#protected[@]} )); then CLEANUP_RESULT+="，受保护跳过 ${#protected[@]} 个"; fi
+  fi
 }
 
 cleanup_grub_kernel() {
   local boot=$1 running=$2 file config environment
   # Only the stock GRUB first-entry layout can be resolved conservatively.
-  command -v grub-script-check >/dev/null && command -v grub-editenv >/dev/null || return 1
-  [[ -f "$boot/grub/grub.cfg" && -r "$boot/grub/grubenv" ]] || return 1
+  if ! command -v grub-script-check >/dev/null || ! command -v grub-editenv >/dev/null; then
+    CLEANUP_KERNEL_REASON='缺少 grub-script-check 或 grub-editenv'
+    return 1
+  fi
+  [[ -f "$boot/grub/grub.cfg" && -r "$boot/grub/grubenv" ]] ||
+    { CLEANUP_KERNEL_REASON='缺少 grub.cfg 或无法读取 grubenv'; return 1; }
   # The kernel post-removal hook regenerates GRUB. The source defaults must
   # also select the first entry; never source local shell configuration.
-  [[ -f /etc/default/grub ]] || return 1
-  for file in /etc/default/grub.d/*.cfg; do [[ ! -e "$file" ]] || return 1; done
+  [[ -f /etc/default/grub ]] || { CLEANUP_KERNEL_REASON='找不到 /etc/default/grub'; return 1; }
+  for file in /etc/default/grub.d/*.cfg; do
+    [[ ! -e "$file" ]] || { CLEANUP_KERNEL_REASON='/etc/default/grub.d 下有额外配置'; return 1; }
+  done
   awk '
     /^[[:space:]]*($|#)/ { next }
     /^GRUB_DEFAULT=(0|"0"|\0470\047)[[:space:]]*$/ { defaults++; next }
@@ -5575,28 +5682,32 @@ cleanup_grub_kernel() {
       unsafe=1
     }
     END { exit (unsafe || defaults > 1) }
-  ' /etc/default/grub || return 1
-  grub-script-check "$boot/grub/grub.cfg" >/dev/null || return 1
-  environment=$(grub-editenv "$boot/grub/grubenv" list) || return 1
-  if grep -Eq '^(next_entry|saved_entry|prev_saved_entry)=' <<<"$environment"; then return 1; fi
+  ' /etc/default/grub || { CLEANUP_KERNEL_REASON='/etc/default/grub 不是标准写法'; return 1; }
+  grub-script-check "$boot/grub/grub.cfg" >/dev/null || { CLEANUP_KERNEL_REASON='grub.cfg 语法检查失败'; return 1; }
+  environment=$(grub-editenv "$boot/grub/grubenv" list) || { CLEANUP_KERNEL_REASON='无法列出 grubenv 内容'; return 1; }
+  if grep -Eq '^(next_entry|saved_entry|prev_saved_entry)=' <<<"$environment"; then
+    CLEANUP_KERNEL_REASON='grubenv 里有 next_entry、saved_entry 或 prev_saved_entry'
+    return 1
+  fi
   # A BOOT_IMAGE for the running kernel and a GRUB installation are both
   # required. With UEFI, confirm firmware is booting Debian's GRUB/shim.
   file=$(awk '{ for (i=1; i<=NF; i++) if ($i ~ /^BOOT_IMAGE=([^[:space:]]*\/)?vmlinuz-/) {
     sub(/^BOOT_IMAGE=([^[:space:]]*\/)?vmlinuz-/, "", $i); print $i
-  }}' /proc/cmdline)
-  [[ "$file" == "$running" ]] || return 1
+  }}' /proc/cmdline) || { CLEANUP_KERNEL_REASON='无法读取内核启动参数'; return 1; }
+  [[ "$file" == "$running" ]] || { CLEANUP_KERNEL_REASON='BOOT_IMAGE 与当前内核不匹配'; return 1; }
   if [[ -d /sys/firmware/efi ]]; then
-    command -v efibootmgr >/dev/null || return 1
-    config=$(efibootmgr -v) || return 1
+    command -v efibootmgr >/dev/null || { CLEANUP_KERNEL_REASON='缺少 efibootmgr'; return 1; }
+    config=$(efibootmgr -v) || { CLEANUP_KERNEL_REASON='无法读取 UEFI 启动项'; return 1; }
     awk '
       /^BootCurrent:/ { current=$2 }
       /^BootNext:/ { uncertain=1 }
       /^BootOrder:/ { split($2, order, ","); first=order[1] }
       /^Boot[0-9A-Fa-f]/ && tolower($0) ~ /\\efi\\debian\\(grub|shim)(x64|aa64)\.efi/ { debian[substr($1,5,4)]=1 }
       END { exit (uncertain || current == "" || first != current || !debian[current]) }
-    ' <<<"$config" || return 1
+    ' <<<"$config" || { CLEANUP_KERNEL_REASON='UEFI 当前项不是 Debian GRUB 默认启动项'; return 1; }
   else
-    dpkg-query -W -f='${db:Status-Status}' grub-pc 2>/dev/null | grep -Fxq installed || return 1
+    dpkg-query -W -f='${db:Status-Status}' grub-pc 2>/dev/null | grep -Fxq installed ||
+      { CLEANUP_KERNEL_REASON='未确认已安装 BIOS GRUB 软件包 grub-pc'; return 1; }
   fi
   cleanup_parse_grub "$boot/grub/grub.cfg"
 }
@@ -5649,16 +5760,20 @@ cleanup_parse_grub() {
       kernel=$2; sub(/^.*\/vmlinuz-/, "", kernel)
     }
     END { if (unsafe || section_end != "" || !fallback || kernel == "") exit 1; print kernel }
-  ' "$1"
+  ' "$1" || { CLEANUP_KERNEL_REASON='grub.cfg 不是标准布局'; return 1; }
 }
 
 cleanup_old_kernel_candidates() {
   local boot=${1:-/boot} modules=${2:-/lib/modules} running default package release output files backup='' abi='' state
   local -a eligible=() releases=()
-  running=$(uname -r) || return 1
-  [[ ! -e "$boot/grub/custom.cfg" && ! -L "$boot/grub/custom.cfg" ]] || return 1
-  default=$(cleanup_grub_kernel "$boot" "$running") || return 1
-  output=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'linux-image-*') || return 1
+  CLEANUP_KERNEL_REASON=''
+  running=$(uname -r) || { CLEANUP_KERNEL_REASON='无法读取当前内核版本'; return 1; }
+  [[ ! -e "$boot/grub/custom.cfg" && ! -L "$boot/grub/custom.cfg" ]] ||
+    { CLEANUP_KERNEL_REASON='存在 /boot/grub/custom.cfg'; return 1; }
+  default=$(cleanup_grub_kernel "$boot" "$running" || { printf '%s' "$CLEANUP_KERNEL_REASON"; exit 1; }) ||
+    { CLEANUP_KERNEL_REASON=$default; return 1; }
+  output=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'linux-image-*') ||
+    { CLEANUP_KERNEL_REASON='无法读取内核软件包列表'; return 1; }
   while IFS=' ' read -r state package; do
     [[ "$state" == ii && "$package" =~ ^linux-image-[0-9][a-zA-Z0-9.+~-]+$ ]] || continue
     release=${package#linux-image-}
@@ -5681,8 +5796,9 @@ cleanup_old_kernel_candidates() {
       backup=$release
     fi
   done <<<"$output"
-  [[ -n "$backup" ]] && printf '%s\n' "${releases[@]}" | grep -Fx "$running" >/dev/null || return 1
-  printf '%s\n' "${releases[@]}" | grep -Fx "$default" >/dev/null || return 1
+  [[ -n "$backup" ]] || { CLEANUP_KERNEL_REASON='找不到备用内核'; return 1; }
+  printf '%s\n' "${releases[@]}" | grep -Fx -- "$running" >/dev/null || { CLEANUP_KERNEL_REASON='找不到完整的当前内核'; return 1; }
+  printf '%s\n' "${releases[@]}" | grep -Fx -- "$default" >/dev/null || { CLEANUP_KERNEL_REASON='找不到完整的 GRUB 默认内核'; return 1; }
   for package in "${eligible[@]}"; do
     release=${package#linux-image-}; release=${release%-unsigned}
     [[ "$release" != "$running" && "$release" != "$default" && "$release" != "$backup" ]] || continue
@@ -5697,12 +5813,22 @@ cleanup_old_kernel_candidates() {
 }
 
 cleanup_old_kernels() {
-  local candidates plan actual versions audit size
+  local candidates plan actual versions audit size installed_count
   local -a packages
   CLEANUP_RESULT='跳过（无法可靠确认当前、默认或备用内核）'
   command -v apt-get >/dev/null && command -v dpkg >/dev/null && command -v dpkg-query >/dev/null || return 0
   audit=$(dpkg --audit) && [[ -z "$audit" ]] || { CLEANUP_RESULT='跳过（dpkg 状态异常）'; return; }
-  candidates=$(cleanup_old_kernel_candidates) || return 0
+  installed_count=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'linux-image-*' |
+    awk '$1 == "ii" && $2 ~ /^linux-image-[0-9]/ {count++} END {print count+0}') || installed_count=0
+  if (( installed_count == 1 )); then CLEANUP_RESULT='无需清理（只有当前内核）'; return; fi
+  # The status distinguishes a package list from the reason carried out of the subshell.
+  if ! candidates=$(cleanup_old_kernel_candidates || { printf '%s' "${CLEANUP_KERNEL_REASON:-}"; exit 1; }); then
+    CLEANUP_KERNEL_REASON=$candidates
+    if [[ -n "$CLEANUP_KERNEL_REASON" ]]; then
+      CLEANUP_RESULT="跳过（无法可靠确认当前、默认或备用内核：$CLEANUP_KERNEL_REASON）"
+    fi
+    return 0
+  fi
   if [[ -z "$candidates" ]]; then CLEANUP_RESULT='无需清理（仅保留当前、默认与备用内核）'; return; fi
   mapfile -t packages <<<"$candidates"
   CLEANUP_RESULT='跳过（内核删除计划涉及额外操作或无法预览）'

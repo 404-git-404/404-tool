@@ -25,6 +25,30 @@ for architecture in amd64 arm64; do
 done
 unset -f dpkg
 
+# Both SmartDNS unholds remain best-effort when apt-mark reports a non-lock error.
+sed "s|/etc/apt/preferences.d|$TEST_TMP/apt/preferences.d|g" "$REPO_ROOT/debian-init.sh" >"$TEST_TMP/apt-installer"
+bash -s "$TEST_TMP" <<'TEST'
+work=$1
+source "$work/apt-installer"
+trap - EXIT ERR HUP INT TERM
+smartdns() { printf 'smartdns %s\n' "$SMARTDNS_VERSION"; }
+dpkg() { [[ "$1" == --print-architecture ]]; printf 'amd64\n'; }
+smartdns_pkg_values
+dpkg-query() { printf '%s\n' "$SMARTDNS_DEB_VERSION"; }
+apt-mark() {
+  [[ "$1 $2" == 'unhold smartdns' && $# == 2 ]]
+  printf 'unhold\n' >>"$work/apt-mark"
+  printf 'E: invalid operation\n' >&2
+  return 100
+}
+sleep() { printf 'unexpected retry\n' >>"$work/apt-mark"; }
+install_smartdns_package
+[[ "$SMARTDNS_DID_INSTALL" == false ]]
+configure_smartdns_apt_policy
+cmp "$work/apt-mark" <(printf 'unhold\nunhold\n')
+grep -Fxq 'Pin-Priority: -1' "$SMARTDNS_APT_PIN"
+TEST
+
 # SmartDNS listens on IPv4 loopback only, in every mode, whether or not ::1 exists.
 for pair in auto:ipv4 auto:dual ipv4:ipv4 dual:dual; do
   NETWORK_STACK=${pair#*:}

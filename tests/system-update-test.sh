@@ -91,6 +91,58 @@ for scenario in default skip permanent-sing permanent-smart permanent-both absen
   esac
 done
 
+for scenario in transient timeout nonlock; do
+  (
+    # A plain variable makes the simulated clock independent of test runtime.
+    unset SECONDS
+    SECONDS=0
+    attempts="$work/mark-$scenario.attempts"
+    sleeps="$work/mark-$scenario.sleeps"
+    : >"$attempts"
+    : >"$sleeps"
+    apt-mark() {
+      [[ "$1 $2" == 'hold smartdns' ]] || fail 'retry changed apt-mark arguments'
+      printf 'attempt\n' >>"$attempts"
+      local count
+      count=$(wc -l <"$attempts")
+      case "$scenario:$count" in
+        transient:2) printf 'marked\n'; return 0 ;;
+        nonlock:1)
+          printf 'Could not get lock (stdout only)\n'
+          printf 'E: invalid package\n\n' >&2
+          return 42 ;;
+        *) printf 'E: Could not get lock (attempt %s)\n' "$count" >&2; return 100 ;;
+      esac
+    }
+    show_apt_holders() { printf '123 apt /var/lib/dpkg/lock-frontend\n'; }
+    sleep() {
+      printf '%s\n' "$1" >>"$sleeps"
+      SECONDS=$((SECONDS + $1))
+      if [[ "$scenario" == timeout && "$1" == 2 ]]; then SECONDS=$((APT_WAIT_MAX - 1)); fi
+    }
+    status=0
+    apt_mark_retry hold smartdns >"$work/mark-out" 2>"$work/mark-err" || status=$?
+    case "$scenario" in
+      transient)
+        [[ "$status" == 0 && $(wc -l <"$attempts") == 2 && $(cat "$sleeps") == 2 ]]
+        grep -Fxq marked "$work/mark-out"
+        grep -Fxq '[INFO] apt-mark 已等待 2 秒。' "$work/mark-err" ;;
+      timeout)
+        [[ "$status" == 100 && $(wc -l <"$attempts") == 3 && $(cat "$sleeps") == $'2\n1' ]]
+        [[ ! -s "$work/mark-out" ]]
+        grep -Fxq 'E: Could not get lock (attempt 3)' "$work/mark-err" ;;
+      nonlock)
+        [[ "$status" == 42 && $(wc -l <"$attempts") == 1 && ! -s "$sleeps" ]]
+        cmp "$work/mark-out" <(printf 'Could not get lock (stdout only)\n')
+        cmp "$work/mark-err" <(printf 'E: invalid package\n\n') ;;
+    esac
+    if [[ "$scenario" != nonlock ]]; then
+      [[ $(grep -Fxc '[INFO] apt-mark 等待 APT/dpkg 锁…' "$work/mark-err") == 1 ]]
+      [[ $(grep -Fxc '123 apt /var/lib/dpkg/lock-frontend' "$work/mark-err") == 1 ]]
+    fi
+  )
+done
+
 # CLI compatibility and direct dispatch never enter initialization collection.
 (
   parse_args --base-only --skip-upgrade --full-upgrade
