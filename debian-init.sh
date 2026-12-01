@@ -6435,6 +6435,7 @@ reinstall_check_ipv4() {
 # 12. IPv6（可选）：0 条默认路由不配置，多于 1 条拒绝
 reinstall_check_ipv6() {
   local -a v6_routes=() v6_addrs=() cidrs=() extras=()
+  local -A v6_kinds=()
   local route line dynamic=false src c
   REINSTALL_V6_MODE='none' REINSTALL_V6_IFACE='' REINSTALL_V6_ADDR='' REINSTALL_V6_GW='' REINSTALL_V6_EXTRA=''
   mapfile -t v6_routes < <(reinstall_ip -6 route show default | sed '/^[[:space:]]*$/d' || true)
@@ -6442,7 +6443,16 @@ reinstall_check_ipv6() {
     log '未检测到 IPv6 默认路由，重装后不配置 IPv6'
     return 0
   fi
-  (( ${#v6_routes[@]} == 1 )) || reinstall_fail "存在多条 IPv6 默认路由（当前 ${#v6_routes[@]} 条）"
+  # dhcpcd and the kernel may both install the RA route: same gateway and NIC, only the metric
+  # differs. Those count as one; a route without via or dev is one more kind (empty value).
+  for line in "${v6_routes[@]}"; do
+    v6_kinds["$(reinstall_route_field via "$line")|$(reinstall_route_field dev "$line")"]=1
+  done
+  (( ${#v6_kinds[@]} == 1 )) ||
+    reinstall_fail "存在多条不同的 IPv6 默认路由（当前 ${#v6_routes[@]} 条，网关或网卡不同）"
+  if (( ${#v6_routes[@]} > 1 )); then
+    log "IPv6 默认路由有 ${#v6_routes[@]} 条，网关和网卡相同，按 1 条处理"
+  fi
   route=${v6_routes[0]}
   REINSTALL_V6_GW=$(reinstall_route_field via "$route")
   REINSTALL_V6_IFACE=$(reinstall_route_field dev "$route")
@@ -6598,7 +6608,7 @@ reinstall_generate_password() {
 }
 
 reinstall_print_summary() {
-  local count i v4="静态 $REINSTALL_V4_ADDR/$REINSTALL_V4_PREFIX，网关 $REINSTALL_V4_GW"
+  local count i note v4="静态 $REINSTALL_V4_ADDR/$REINSTALL_V4_PREFIX，网关 $REINSTALL_V4_GW"
   if [[ "$REINSTALL_V4_MODE" == dhcp ]]; then v4="DHCP（当前 $REINSTALL_V4_ADDR/$REINSTALL_V4_PREFIX）"; fi
   ui_use_target out
   printf '\n'
@@ -6611,8 +6621,17 @@ reinstall_print_summary() {
   if [[ -n "$REINSTALL_KEYS_FILE_OVERRIDE" ]]; then
     ui_box_line_color "$C_YELLOW" "测试：公钥文件改读 $REINSTALL_KEYS_FILE_OVERRIDE"
   fi
-  if [[ "$REINSTALL_HOST_VALID" == true ]]; then
+  if [[ "$REINSTALL_HOST_VALID" == true && "$REINSTALL_NEW_HOST" == "$REINSTALL_HOST" ]]; then
     ui_box_line "主机名：$REINSTALL_NEW_HOST"
+  elif [[ "$REINSTALL_HOST_VALID" == true ]]; then
+    # Only the case differs: the confirmation still asks for this machine's hostname as it is.
+    note="（新系统用小写；确认时请输入本机主机名 $REINSTALL_HOST）"
+    if (( $(ui_display_width "主机名：$REINSTALL_NEW_HOST$note") <= UI_WIDTH - 4 )); then
+      ui_box_line "主机名：$REINSTALL_NEW_HOST$note"
+    else
+      ui_box_line "主机名：$REINSTALL_NEW_HOST"
+      ui_box_line "$note"
+    fi
   else
     ui_box_line_color "$C_YELLOW" '当前主机名不合法，新系统将使用 debian'
   fi
@@ -6732,7 +6751,8 @@ reinstall_confirm_password() {
   ui_box_top '请现在保存 root 密码'
   ui_box_line "root 密码：$REINSTALL_ROOT_PASS" "root 密码：${C_BOLD}${C_YELLOW}${REINSTALL_ROOT_PASS}${C_RESET}"
   ui_box_line '仅用于 VNC 控制台登录；重装后商家面板显示的旧密码会失效'
-  ui_box_line '复制保存好后，输入密码的最后 4 位继续（区分大小写；Ctrl+C 退出，不会开始重装）'
+  ui_box_line '复制保存好后，输入密码的最后 4 位继续（区分大小写）'
+  ui_box_line 'Ctrl+C 退出，不会开始重装'
   ui_box_bottom
   while true; do
     answer=''

@@ -11,6 +11,8 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+# box_text <file>: every line with the box borders and the padding removed.
+box_text() { sed -E 's/^[^ ]+ //; s/ +[^ ]+$//' "$1"; }
 
 # Terminal output (prompts and re-ask hints) goes to a plain file instead of the real /dev/tty;
 # every reply comes from a read_tty double. Removing the file simulates a missing terminal.
@@ -226,11 +228,45 @@ t_v6_none() {
 }
 expect_ok 'IPv6 without default route' t_v6_none
 
+if grep -Fq '按 1 条处理' "$work/last.out"; then fail 'single IPv6 default route logged as merged'; fi
+
 t_v6_two_routes() {
   FAKE_V6_ROUTE=$'default via 2001:db8:ff::1 dev eth0 metric 1024\ndefault via 2001:db8:ff::2 dev eth1 metric 1024'
   reinstall_check_ipv6
 }
-expect_die 'IPv6 two default routes' '无法重装：存在多条 IPv6 默认路由（当前 2 条）' t_v6_two_routes
+expect_die 'IPv6 two default routes' '无法重装：存在多条不同的 IPv6 默认路由（当前 2 条，网关或网卡不同）' t_v6_two_routes
+
+# dhcpcd and the kernel both handle the RA: same gateway and NIC, only the metric differs -> one.
+t_v6_same_routes() {
+  FAKE_V6_ROUTE=$'default via fe80::1 dev eth0 proto ra metric 1002 pref medium\ndefault via fe80::1 dev eth0 proto ra metric 1024 expires 1790sec hoplimit 64 pref medium'
+  FAKE_ADDR6[eth0]='2: eth0    inet6 2001:db8:1:0:5054:ff:fe12:3456/64 scope global dynamic mngtmpaddr noprefixroute \       valid_lft 86000sec preferred_lft 14000sec'
+  reinstall_check_ipv6
+  [[ "$REINSTALL_V6_MODE" == auto && "$REINSTALL_V6_GW" == fe80::1 && "$REINSTALL_V6_IFACE" == eth0 ]] ||
+    fail "v6 same routes: $REINSTALL_V6_MODE $REINSTALL_V6_GW $REINSTALL_V6_IFACE"
+}
+expect_ok 'IPv6 two default routes with the same gateway and NIC' t_v6_same_routes
+grep -Fxq '[INFO] IPv6 默认路由有 2 条，网关和网卡相同，按 1 条处理' "$work/last.out" || fail 'merged IPv6 default routes not logged'
+t_v6_routes_gw() {
+  FAKE_V6_ROUTE=$'default via fe80::1 dev eth0 proto ra metric 1002\ndefault via fe80::2 dev eth0 proto ra metric 1024'
+  reinstall_check_ipv6
+}
+expect_die 'IPv6 two default routes, different gateways' '无法重装：存在多条不同的 IPv6 默认路由（当前 2 条，网关或网卡不同）' t_v6_routes_gw
+t_v6_routes_dev() {
+  FAKE_V6_ROUTE=$'default via fe80::1 dev eth0 proto ra metric 1002\ndefault via fe80::1 dev eth1 proto ra metric 1024'
+  reinstall_check_ipv6
+}
+expect_die 'IPv6 two default routes, different NICs' '无法重装：存在多条不同的 IPv6 默认路由（当前 2 条，网关或网卡不同）' t_v6_routes_dev
+# A route without dev is a kind of its own; two of them still fail on the missing field.
+t_v6_routes_nodev() {
+  FAKE_V6_ROUTE=$'default via fe80::1 dev eth0 metric 1002\ndefault via fe80::1 metric 1024'
+  reinstall_check_ipv6
+}
+expect_die 'IPv6 default routes, one without dev' '无法重装：存在多条不同的 IPv6 默认路由（当前 2 条，网关或网卡不同）' t_v6_routes_nodev
+t_v6_routes_nodev_twice() {
+  FAKE_V6_ROUTE=$'default via fe80::1 metric 1002\ndefault via fe80::1 metric 1024'
+  reinstall_check_ipv6
+}
+expect_die 'IPv6 default routes, both without dev' '无法重装：无法解析 IPv6 默认路由的网关或网卡' t_v6_routes_nodev_twice
 
 # IPv4 and IPv6 on two different NICs, including MAC lookup through the fake /sys.
 t_dual_nic() {
@@ -399,10 +435,29 @@ t_valid_hostname_summary() {
   reinstall_print_summary
 }
 expect_ok 'valid hostname summary' t_valid_hostname_summary
-grep -Fq '主机名：vps-test' "$work/last.out" || fail 'lowercased hostname not shown'
+box_text "$work/last.out" | grep -Fxq '主机名：vps-test（新系统用小写；确认时请输入本机主机名 VPS-Test）' || fail 'lowercased hostname not explained'
 grep -Fq 'IPv6：不配置（当前系统没有 IPv6 默认路由；若面板分配了 IPv6，重装后需手动添加）' "$work/last.out" || fail 'missing IPv6 no-default-route guidance'
 if grep -Fq '不合法' "$work/last.out"; then fail 'valid hostname reported as invalid'; fi
 if grep -Fq '将先安装 gpgv' "$work/last.out"; then fail 'gpgv line shown although gpgv is present'; fi
+# The note fits on the hostname line within 72 columns, or gets a line of its own; none when the
+# hostname is already lowercase.
+t_hostname_case_summary() {
+  use_host
+  UI_WIDTH=72
+  REINSTALL_V6_MODE=none
+  REINSTALL_HOST=$1
+  reinstall_pick_new_hostname
+  reinstall_print_summary
+}
+expect_ok 'hostname case note on one line' t_hostname_case_summary 'x9wnrZWh'
+box_text "$work/last.out" | grep -Fxq '主机名：x9wnrzwh（新系统用小写；确认时请输入本机主机名 x9wnrZWh）' || fail 'short hostname note not on one line'
+expect_ok 'hostname case note on its own line' t_hostname_case_summary 'Vps-Test-Long-Name'
+box_text "$work/last.out" >"$work/summary.text"
+grep -Fx -A 1 '主机名：vps-test-long-name' "$work/summary.text" | tail -n 1 | grep -Fxq '（新系统用小写；确认时请输入本机主机名 Vps-Test-Long-Name）' ||
+  fail "long hostname note not on the next line: $(grep -F -A 1 '主机名：' "$work/summary.text")"
+expect_ok 'hostname without a case difference' t_hostname_case_summary 'vps-test'
+box_text "$work/last.out" | grep -Fxq '主机名：vps-test' || fail 'lowercase hostname line changed'
+if grep -Fq '新系统用小写' "$work/last.out"; then fail 'case note shown for a lowercase hostname'; fi
 
 # ---- 4. preseed and net.env ---------------------------------------------------
 
@@ -1829,7 +1884,8 @@ password_box=(
   '请现在保存 root 密码'
   'root 密码：FixturePassword12345'
   '仅用于 VNC 控制台登录；重装后商家面板显示的旧密码会失效'
-  '复制保存好后，输入密码的最后 4 位继续（区分大小写；Ctrl+C 退出，不会开始重装）'
+  '复制保存好后，输入密码的最后 4 位继续（区分大小写）'
+  'Ctrl+C 退出，不会开始重装'
 )
 prev=$(grep -Fn '主机名确认通过' "$work/last.out" | head -n 1 | cut -d: -f1)
 [[ -n "$prev" ]] || fail 'hostname not confirmed before the password box'
@@ -1842,6 +1898,17 @@ done
 [[ "$(grep -c 'root 密码：FixturePassword12345' "$work/last.out")" == 2 ]] || fail 'password not shown in both the summary and the password box'
 [[ "$(grep -cF 'ui_box_line "root 密码：$REINSTALL_ROOT_PASS" "root 密码：${C_BOLD}${C_YELLOW}${REINSTALL_ROOT_PASS}${C_RESET}"' "$repo/debian-init.sh")" == 3 ]] ||
   fail 'password box does not render the password like the summary and ready boxes'
+# At 72 columns every password box line stays whole: the box lines are exactly these, in order.
+t_password_box_72() {
+  use_host
+  UI_WIDTH=72
+  REPLIES=('2345')
+  paste_fakes
+  reinstall_confirm_password
+}
+expect_ok 'password box at 72 columns' t_password_box_72
+[[ "$(box_text "$work/last.out" | grep -Fx -A 4 '请现在保存 root 密码' | grep -v '请现在保存' | head -n 4)" == "$(printf '%s\n' "${password_box[@]:1}")" ]] ||
+  fail "password box wraps at 72 columns: $(cat "$work/last.out")"
 t_password_case() {
   use_host
   REINSTALL_ROOT_PASS='FixturePasswordAbCd'
