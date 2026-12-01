@@ -229,7 +229,7 @@ done
     printf 'applied\n' >>"$work/printk-applies"
     if [[ ${sysctl_fails:-false} == true ]]; then echo 'fixture permission denied' >&2; return 1; fi
   }
-  expected=$'# 由 404-vps-tools 写入：UFW 拦截日志保留在 journal，避免刷屏控制台。\nkernel.printk = 4 4 1 7'
+  expected=$'# 由 404-tool 写入：UFW 拦截日志保留在 journal，避免刷屏控制台。\nkernel.printk = 4 4 1 7'
   [[ ! -e "${PRINTK_SYSCTL%/*}" ]] || fail 'printk fixture must start without the parent directory'
   configure_console_logging
   [[ -d "${PRINTK_SYSCTL%/*}" ]] || fail 'printk parent directory was not created'
@@ -243,12 +243,20 @@ done
   [[ "$(stat -c '%i %y' "$PRINTK_SYSCTL")" == "$before" ]]
   [[ "$(wc -l <"$work/printk-applies")" == 2 && ! -e "$BACKUP_DIR" ]]
 
+  legacy_content=${expected/404-tool/404-vps-tools}
+  printf '%s\n' "$legacy_content" >"$PRINTK_SYSCTL"
+  touch -d '2000-01-01' "$PRINTK_SYSCTL"
+  configure_console_logging
+  cmp "$PRINTK_SYSCTL" <(printf '%s\n' "$legacy_content")
+  [[ "$(stat -c '%i %y' "$PRINTK_SYSCTL")" == "$before" ]]
+  [[ "$(wc -l <"$work/printk-applies")" == 3 && ! -e "$BACKUP_DIR" ]]
+
   printf 'kernel.printk = 7 4 1 7\n' >"$PRINTK_SYSCTL"
   sysctl_fails=true configure_console_logging 2>"$work/printk.warn"
   cmp "$PRINTK_SYSCTL" <(printf '%s\n' "$expected")
   grep -Fxq 'kernel.printk = 7 4 1 7' "$BACKUP_DIR/files$PRINTK_SYSCTL"
   grep -Fxq '[WARN] 控制台日志级别未能生效：fixture permission denied' "$work/printk.warn"
-  [[ "$(wc -l <"$work/printk-applies")" == 3 ]]
+  [[ "$(wc -l <"$work/printk-applies")" == 4 ]]
 
   rm -- "$PRINTK_SYSCTL"
   printf 'operator configuration\n' >"$work/printk-target"
@@ -278,7 +286,7 @@ done
   ) 2>"$work/printk.warn"
   grep -Fq '[WARN] 无法写入控制台日志配置' "$work/printk.warn"
   grep -Fxq 'operator configuration' "$PRINTK_SYSCTL"
-  [[ "$(wc -l <"$work/printk-applies")" == 3 ]]
+  [[ "$(wc -l <"$work/printk-applies")" == 4 ]]
 )
 
 for scenario in ipv6-restore ipv6-keep; do

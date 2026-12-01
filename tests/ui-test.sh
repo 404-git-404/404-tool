@@ -103,7 +103,7 @@ grep -Eq '^\[ERROR\] ' "$work/die.err" || fail 'die output did not start with [E
   trap - EXIT ERR HUP INT TERM
   ui_init
   UI_WIDTH=72
-  ui_box_top "404-vps-tools · debian-init.sh v$SCRIPT_VERSION"
+  ui_box_top "404-tool · debian-init.sh v$SCRIPT_VERSION"
   ui_box_line '纯中文测试行：安全加固与初始化配置'
   ui_box_line 'Pure English test line 1234567890'
   ui_box_line '8. 安全加固（体检 → 建议 → 确认后执行）'
@@ -249,13 +249,23 @@ if [[ "$(uname -s)" == Linux ]] && command -v script >/dev/null 2>&1; then
   if has_escape "$work/pty-dumb.out"; then fail 'TERM=dumb emitted ANSI escapes in PTY'; fi
 
   # Normal PTY with xterm-256color: colors enabled, and stripped box lines have uniform width.
-  printf '0\n' | env -u NO_COLOR TERM=xterm-256color script -qec \
-    "bash -c 'source \"$repo/debian-init.sh\"; UI_WIDTH=72; select_install_mode'" \
-    /dev/null >"$work/pty-color.out"
+  cat >"$work/menu-probe.sh" <<PROBE
+source "$repo/debian-init.sh"
+UI_WIDTH=72
+preflight() { echo 'unexpected preflight'; exit 91; }
+acquire_lock() { echo 'unexpected lock'; exit 92; }
+run_google_region_check() { printf '\nGoogle check reached\n'; }
+main
+PROBE
+  printf '10\n' | env -u NO_COLOR TERM=xterm-256color script -qec \
+    "bash \"$work/menu-probe.sh\"" /dev/null >"$work/pty-color.out"
+  tr -d '\r' <"$work/pty-color.out" | grep -Fxq 'Google check reached' || fail 'menu [10] did not dispatch'
+  grep -Fq '请选择 [0-10]: ' "$work/pty-color.out" || fail 'menu prompt does not include 10'
   has_escape "$work/pty-color.out" || fail 'PTY menu did not emit ANSI color codes'
   tr -d '\r' <"$work/pty-color.out" | strip_ansi | grep -E '^[╭│├╰]' >"$work/pty-menu-box.txt"
   [[ -s "$work/pty-menu-box.txt" ]] || fail 'PTY menu box missing'
   check_uniform_width "$work/pty-menu-box.txt" 72
+  grep -Eq '^│ 10\. Google 地区检测 +│$' "$work/pty-menu-box.txt" || fail 'menu [10] must fit on one row'
 
   # The UFW row is yellow unless the first ufw status line is exactly "Status: active".
   cat >"$work/report-probe.sh" <<PROBE

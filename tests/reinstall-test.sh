@@ -1112,7 +1112,7 @@ late_fn() { awk -v f="$1() {" '$0 == f {p=1} p {print} p && $0 == "}" {exit}' "$
   printf 'ensure_dhcpcd_noarp "$1"\necho "rc=$?"\n'
 } >"$work/noarp.sh"
 grep -Fxq 'ensure_dhcpcd_noarp() {' "$work/noarp.sh" || fail 'ensure_dhcpcd_noarp not found in late.sh'
-noarp_block=$'\n# Added by 404-vps-tools [9]: the provider may answer ARP for the leased address (proxy ARP);\n# dhcpcd\'s address conflict check would then drop the lease in a loop.\nnoarp\n'
+noarp_block=$'\n# Added by 404-tool [9]: the provider may answer ARP for the leased address (proxy ARP);\n# dhcpcd\'s address conflict check would then drop the lease in a loop.\nnoarp\n'
 for v6_sh in "${v6_shells[@]}"; do
   nroot="$work/noarp-$v6_sh"
   rm -rf -- "$nroot"
@@ -1127,6 +1127,10 @@ for v6_sh in "${v6_shells[@]}"; do
   out=$(PATH="$fake:$PATH" FAKE_SYSLOG="$work/syslog" "$v6_sh" "$work/noarp.sh" "$nroot" 2>&1) || fail "$v6_sh: noarp present exited: $out"
   [[ "$out" == $'404-reinstall: late: dhcpcd noarp already present\nrc=0' ]] || fail "$v6_sh: noarp present output: $out"
   cmp -s -- "$nroot/before" "$nroot/etc/dhcpcd.conf" || fail "$v6_sh: noarp present changed dhcpcd.conf"
+  printf 'hostname%s' "${noarp_block/404-tool/404-vps-tools}" >"$nroot/before"
+  cp -- "$nroot/before" "$nroot/etc/dhcpcd.conf"
+  PATH="$fake:$PATH" FAKE_SYSLOG="$work/syslog" "$v6_sh" "$work/noarp.sh" "$nroot" >/dev/null 2>&1
+  cmp -s -- "$nroot/before" "$nroot/etc/dhcpcd.conf" || fail "$v6_sh: legacy noarp block changed"
   # Missing (a commented or longer word does not count, no newline at the end): appended once,
   # the original content untouched; a second run finds it.
   printf '# noarp\nnoarpx\nhostname\noption rapid_commit' >"$nroot/etc/dhcpcd.conf"

@@ -52,16 +52,16 @@ rejects 'unknown tag' git_in bash "$checks" on-main refs/tags/v9.9.9 origin/main
 rejects 'missing main ref' git_in bash "$checks" on-main refs/tags/v0.1.0 origin/nonexistent
 rejects 'no argument' git_in bash "$checks" on-main
 
-# (b) The tag must equal the version constant of all three scripts.
+# (b) The tag must equal the version constant of both scripts.
 mkdir "$work/scripts"
-cp "$repo/debian-init.sh" "$repo/alpine-init.sh" "$repo/gg-status" "$work/scripts/"
+cp "$repo/debian-init.sh" "$repo/alpine-init.sh" "$work/scripts/"
 current=$(bash "$repo/debian-init.sh" --version)
 current=${current#debian-init.sh }
 passes 'tag equals every script version' bash "$checks" versions "v$current" "$work/scripts"
 rejects 'tag newer than the scripts' bash "$checks" versions v9.9.9 "$work/scripts"
 rejects 'tag older than the scripts' bash "$checks" versions v0.0.1 "$work/scripts"
 rejects 'tag with a prerelease suffix' bash "$checks" versions "v$current-rc1" "$work/scripts"
-for script in debian-init.sh alpine-init.sh gg-status; do
+for script in debian-init.sh alpine-init.sh; do
   mkdir "$work/mismatch-$script"
   cp "$work/scripts/"* "$work/mismatch-$script/"
   sed -i "s/SCRIPT_VERSION='$current'/SCRIPT_VERSION='9.9.9'/" "$work/mismatch-$script/$script"
@@ -162,9 +162,9 @@ rejects 'unknown command' bash "$checks" publish v0.1.0
 
 # Release notes pin every README command to the tag.
 bash "$repo/.github/scripts/release-notes.sh" v1.2.3 "$repo/README.md" >"$work/notes"
-[[ "$(grep -c 'releases/download/v1.2.3' "$work/notes")" == 3 ]] || fail 'notes must pin all three commands to the tag'
+[[ "$(grep -c 'releases/download/v1.2.3' "$work/notes")" == 2 ]] || fail 'notes must pin both commands to the tag'
 if grep -Fq 'latest' "$work/notes"; then fail 'notes still point at latest'; fi
-grep -Fq 'SHA256SUMS' "$work/notes" || fail 'notes do not mention SHA256SUMS'
+grep -Fxq 'Files: debian-init.sh, alpine-init.sh, SHA256SUMS (sha256sum format).' "$work/notes" || fail 'notes list the wrong assets'
 if bash "$repo/.github/scripts/release-notes.sh" 'v1.2' "$repo/README.md" >/dev/null 2>&1; then fail 'notes accepted a bad tag'; fi
 printf '```sh\necho no download url here\n```\n' >"$work/bad-readme"
 if bash "$repo/.github/scripts/release-notes.sh" v1.2.3 "$work/bad-readme" >/dev/null 2>&1; then fail 'notes accepted a command that cannot be pinned'; fi
@@ -190,6 +190,9 @@ for gate in tag-format tag-matches-head on-main versions release-absent latest-n
 done
 grep -Fq 'release-checks.sh versions "$TAG" dist' "$workflow" || fail 'the packaged files are not version-checked'
 grep -Fq 'release-checks.sh on-main HEAD origin/main' "$workflow" || fail 'the checked-out commit must be tested for being on main'
+grep -Fxq '          cp debian-init.sh alpine-init.sh dist/' "$workflow" || fail 'wrong scripts in Release packaging'
+grep -Fxq '          sha256sum debian-init.sh alpine-init.sh > SHA256SUMS' "$workflow" || fail 'wrong scripts in Release checksum manifest'
+grep -Fxq "            dist/debian-init.sh dist/alpine-init.sh dist/SHA256SUMS \\" "$workflow" || fail 'wrong Release attachments'
 # One repository-wide, serial queue; nothing is ever cancelled mid-publish.
 [[ "$(awk '/^concurrency:/{getline a; getline b; print a "|" b; exit}' "$workflow")" == '  group: release|  cancel-in-progress: false' ]] ||
   fail 'concurrency must be group release with cancel-in-progress: false'

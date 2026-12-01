@@ -10,6 +10,12 @@ cleanup() {
 }
 
 trap cleanup EXIT
+(
+  # shellcheck disable=SC1091
+  source "$repo_root/debian-init.sh"
+  trap - EXIT ERR HUP INT TERM
+  google_region_source
+) >"$test_root/gg-status"
 
 cat > "$test_root/curl" <<'EOF'
 #!/bin/sh
@@ -71,18 +77,17 @@ run_container() {
   install_command=$2
 
   docker run --rm \
-    -v "$repo_root:/work:ro" \
     -v "$test_root:/fixture:ro" \
     "$image" /bin/sh -c "
       $install_command
-      /bin/sh -n /work/gg-status
-      normal=\$(PATH=/fixture:\$PATH /bin/sh /work/gg-status)
+      /bin/sh -n /fixture/gg-status
+      normal=\$(PATH=/fixture:\$PATH /bin/sh /fixture/gg-status)
       expected_normal='YouTube: NOT_CN [US]
 Google Search: OK
 Google Sign-in: REACHABLE
 Gemini: AVAILABLE [USA]'
       test \"\$normal\" = \"\$expected_normal\"
-      mixed=\$(GG_CONTAINER_CASE=mixed PATH=/fixture:\$PATH /bin/sh /work/gg-status)
+      mixed=\$(GG_CONTAINER_CASE=mixed PATH=/fixture:\$PATH /bin/sh /fixture/gg-status)
       expected_mixed='YouTube: CN
 Google Search: CHALLENGE
 Google Sign-in: BLOCKED

@@ -634,6 +634,7 @@ policy_unchanged
 
 # A leftover stub from an interrupted run, with no backup: the user never had a policy-rc.d.
 setup_case policy-stale-stub
+[[ "$POLICY_RC_D_MARK" == '# 404-tool: temporary sing-box service restart block' ]]
 printf '#!/bin/sh\n%s\nexit 101\n' "$POLICY_RC_D_MARK" >"$root/usr-sbin/policy-rc.d"
 run_case
 expect_rc 0
@@ -641,10 +642,10 @@ out_has '已删除上次中断遗留的 policy-rc.d 脚桩'
 policy_clean
 [[ "$(cat "$c/version")" == 1.13.0 ]]
 
-# Leftover stub plus backup: the user's file comes back; a foreign file next to a backup is not touched.
+# A leftover stub with the old marker must still be restored from the user's backup.
 setup_case policy-leftover; original_policy
 mv "$root/usr-sbin/policy-rc.d" "$root/usr-sbin/policy-rc.d.404-vps-backup"
-printf '#!/bin/sh\n%s\nexit 101\n' "$POLICY_RC_D_MARK" >"$root/usr-sbin/policy-rc.d"
+printf '#!/bin/sh\n%s\nexit 101\n' '# 404-vps-tools: temporary sing-box service restart block' >"$root/usr-sbin/policy-rc.d"
 run_case; expect_rc 0
 out_has '已还原上次中断遗留'
 policy_unchanged

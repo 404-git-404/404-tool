@@ -71,7 +71,7 @@ for scenario in installed not-installed config-files repeat cancel extra simulat
     }
     read_tty() {
       case "$1" in
-        '请选择 [0-9]: ') printf -v "$2" 8 ;;
+        '请选择 [0-10]: ') printf -v "$2" 8 ;;
         '确认卸载 QEMU Guest Agent？ [y/n] ')
           echo confirm >>"$trace"
           # Cancelling: Enter has no default and asks again; then n.

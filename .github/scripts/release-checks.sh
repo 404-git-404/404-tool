@@ -12,7 +12,7 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 readonly TAG_PATTERN='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 readonly VERSION_PATTERN="^(readonly )?SCRIPT_VERSION='((0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*))'\$"
-readonly -a VERSIONED_SCRIPTS=(debian-init.sh alpine-init.sh gg-status)
+readonly -a VERSIONED_SCRIPTS=(debian-init.sh alpine-init.sh)
 
 fail() {
   printf '::error::%s\n' "$*" >&2

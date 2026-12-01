@@ -3,7 +3,6 @@
 set -Eeuo pipefail
 
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-script="$repo_root/gg-status"
 test_shell=${GG_STATUS_SHELL:-/bin/sh}
 test_root=$(mktemp -d)
 mock_bin="$test_root/bin"
@@ -14,6 +13,15 @@ cleanup() {
 }
 
 trap cleanup EXIT
+(
+  # shellcheck disable=SC1091
+  source "$repo_root/debian-init.sh"
+  trap - EXIT ERR HUP INT TERM
+  google_region_source
+) >"$test_root/gg-status"
+script="$test_root/gg-status"
+cmp -- "$repo_root/tests/fixtures/gg-status-f0c8d06.txt" "$script"
+"$test_shell" -n "$script"
 mkdir -p "$mock_bin"
 
 cat > "$mock_bin/curl" <<'EOF'

@@ -9,17 +9,17 @@
 # script's line must fail before the marker.
 set -Eeuo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-readonly OFFICIAL_BASE='https://github.com/404-git-404/404-vps-tools/releases/latest/download'
-readonly -a NAMES=(debian-init.sh alpine-init.sh gg-status)
-readonly -a FINALS=('bash debian-init.sh' 'sh alpine-init.sh' 'sh gg-status')
+readonly OFFICIAL_BASE='https://github.com/404-git-404/404-tool/releases/latest/download'
+readonly -a NAMES=(debian-init.sh alpine-init.sh)
+readonly -a FINALS=('bash debian-init.sh' 'sh alpine-init.sh')
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
 run_commands() {
   local base=$1 mode=$2 line lang command verified scenario index shell_name out err rc scenarios strict_name
   local -a lines=()
   mapfile -t lines < <(bash "$repo/.github/scripts/readme-commands.sh" "$repo/README.md")
-  [[ ${#lines[@]} -eq 3 ]] || fail "README must contain exactly three commands, found ${#lines[@]}"
-  for index in 0 1 2; do
+  [[ ${#lines[@]} -eq 2 ]] || fail "README must contain exactly two commands, found ${#lines[@]}"
+  for index in "${!NAMES[@]}"; do
     line=${lines[$index]}
     lang=${line%%$'\t'*}
     command=${line#*$'\t'}
@@ -65,21 +65,21 @@ start_server() {
   mkdir -p "$root"
   for scenario in ok tampered; do
     mkdir "$root/$scenario"
-    cp "$repo/debian-init.sh" "$repo/alpine-init.sh" "$repo/gg-status" "$root/$scenario/"
+    cp "$repo/debian-init.sh" "$repo/alpine-init.sh" "$root/$scenario/"
   done
   for name in "${NAMES[@]}"; do
     mkdir "$root/missing-$name"
-    cp "$repo/debian-init.sh" "$repo/alpine-init.sh" "$repo/gg-status" "$root/missing-$name/"
+    cp "$repo/debian-init.sh" "$repo/alpine-init.sh" "$root/missing-$name/"
   done
   (cd "$root/ok" && sha256sum --text "${NAMES[@]}" >SHA256SUMS)
   grep -Eq '^[0-9a-f]{64}  ' "$root/ok/SHA256SUMS" || fail 'SHA256SUMS is not in the two-space sha256sum format'
   # The scripts change after SHA256SUMS was made.
   cp "$root/ok/SHA256SUMS" "$root/tampered/SHA256SUMS"
   for name in "${NAMES[@]}"; do printf '\n# tampered\n' >>"$root/tampered/$name"; done
-  for index in 0 1 2; do
+  for index in "${!NAMES[@]}"; do
     name=${NAMES[$index]}
     grep -v " $name\$" "$root/ok/SHA256SUMS" >"$root/missing-$name/SHA256SUMS"
-    [[ "$(wc -l <"$root/missing-$name/SHA256SUMS")" -eq 2 ]] || fail "could not drop the $name line"
+    [[ "$(wc -l <"$root/missing-$name/SHA256SUMS")" -eq 1 ]] || fail "could not drop the $name line"
   done
   python3 -I - "$root" "$root/port" >"$root/server.log" 2>&1 <<'PY' &
 import http.server, os, sys
@@ -125,11 +125,8 @@ PY
 }
 
 check_versions_inside() {
-  local name
-  # busybox ash on Alpine, dash on Debian: the POSIX scripts must answer --version before any work.
-  for name in alpine-init.sh gg-status; do
-    sh "$repo/$name" --version | grep -Eq "^$name [0-9]+\\.[0-9]+\\.[0-9]+\$" || fail "$name --version under sh"
-  done
+  # busybox ash on Alpine and dash on Debian must both print the Alpine version.
+  sh "$repo/alpine-init.sh" --version | grep -Eq '^alpine-init.sh [0-9]+\.[0-9]+\.[0-9]+$' || fail 'alpine-init.sh --version under sh'
   bash "$repo/debian-init.sh" --version | grep -Eq '^debian-init.sh [0-9]+\.[0-9]+\.[0-9]+$' || fail 'debian-init.sh --version'
   echo 'ok: --version under this container shell'
 }

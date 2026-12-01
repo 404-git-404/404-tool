@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  RELEASE_BASE: https://github.com/404-git-404/404-vps-tools/releases/download/smartdns-debian-pinned-2026-07
+  RELEASE_BASE: https://github.com/404-git-404/404-tool/releases/download/smartdns-debian-pinned-2026-07
   RELEASE_TAG: smartdns-debian-pinned-2026-07
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           bash .github/scripts/ci-fetch.sh --github-api \
-            "https://api.github.com/repos/404-git-404/404-vps-tools/releases/tags/$RELEASE_TAG" \
+            "https://api.github.com/repos/404-git-404/404-tool/releases/tags/$RELEASE_TAG" \
             /tmp/release.json
           jq -e '
             .tag_name == "smartdns-debian-pinned-2026-07" and
@@ -68,7 +68,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           http_code=$(bash .github/scripts/ci-fetch.sh --github-api --allow-not-found \
-            https://api.github.com/repos/404-git-404/404-vps-tools/releases/latest \
+            https://api.github.com/repos/404-git-404/404-tool/releases/latest \
             /tmp/latest.json)
           case "$http_code" in
             200) test "$(jq -r .tag_name /tmp/latest.json)" != "$RELEASE_TAG" ;;
