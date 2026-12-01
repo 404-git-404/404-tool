@@ -134,6 +134,17 @@ GRUB
   sed -i 's/lsb_release -i -s/echo custom/' "$root/etc/default/grub"
   cleanup_old_kernels
   [[ "$CLEANUP_RESULT" == '跳过（无法可靠确认当前、默认或备用内核：/etc/default/grub 不是标准写法）' ]] || fail 'accepted a custom GRUB distributor'
+
+  sed '/^GRUB_DISTRIBUTOR=/d' "$root/trixie-defaults" >"$root/defaults-without-distributor"
+  distributor='GRUB_DISTRIBUTOR="$(. /etc/os-release && echo ${NAME})"'
+  { cat "$root/defaults-without-distributor"; printf '  %s  \n' "$distributor"; } >"$root/etc/default/grub"
+  [[ "$(cleanup_old_kernel_candidates)" == linux-image-6.12.116+deb13-amd64 ]] || fail 'cloud image GRUB distributor was rejected'
+  for variant in "$distributor; true" 'GRUB_DISTRIBUTOR="$(. /etc/os-release && printf ${NAME})"'; do
+    { cat "$root/defaults-without-distributor"; printf '%s\n' "$variant"; } >"$root/etc/default/grub"
+    cleanup_old_kernels
+    [[ "$CLEANUP_RESULT" == '跳过（无法可靠确认当前、默认或备用内核：/etc/default/grub 不是标准写法）' ]] ||
+      fail "accepted GRUB distributor variant: $variant"
+  done
   cp "$root/trixie-defaults" "$root/etc/default/grub"
 
   cp "$boot/grub/grub.cfg" "$root/grub.cfg.orig"

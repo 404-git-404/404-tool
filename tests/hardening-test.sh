@@ -537,7 +537,8 @@ audit_debian_package official || fail 'seven-space Debian origin at priority 100
   # shellcheck disable=SC2317
   dpkg-query() {
     if [[ "$1" == -W && "$2" == '-f=${binary:Package}\t${db:Status-Status}\t${Version}\n' ]]; then
-      printf '%s\tinstalled\t1.0\n' "linux-image-$fixture_release:amd64" removed-from-sources:amd64 removed-manual:i386 outdated vendor-only
+      printf '%s\tinstalled\t1.0\n' "linux-image-$fixture_release:amd64" removed-no-candidate outdated vendor-only pinned-at-installed mixed-sources
+      printf '%s\tinstalled\t3.11.2-6+deb12u9\n' removed-from-sources:amd64 removed-manual:i386
       printf '%s\t%s\t1.0\n' "$fixture_meta" "$fixture_meta_status"
     else
       fixture_dpkg-query "$@"
@@ -545,17 +546,25 @@ audit_debian_package official || fail 'seven-space Debian origin at priority 100
   }
   # shellcheck disable=SC2317
   apt-cache() {
-    local package
+    local package installed_version
     if (( $# == 5 )); then fixture_apt-cache "$@"; return; fi
     check_audit_apt_cache_args "$@" || return 1
     [[ "$6" == -- ]]
     shift 6
     for package; do
-      printf '%s:\n  Installed: 1.0\n' "${package%:amd64}"
+      installed_version=1.0
       case "$package" in
-        removed-from-sources:amd64|removed-manual:i386|linux-image-"$fixture_release:amd64") printf '  Candidate: (none)\n' ;;
-        outdated) printf '  Candidate: 2.0\n  Version table:\n     2.0 1001\n       1001 https://deb.debian.org/debian trixie/main amd64 Packages\n' ;;
+        removed-from-sources:amd64|removed-manual:i386) installed_version=3.11.2-6+deb12u9 ;;
+      esac
+      printf '%s:\n  Installed: %s\n' "${package%:amd64}" "$installed_version"
+      case "$package" in
+        removed-from-sources:amd64|removed-manual:i386)
+          printf '  Candidate: %s\n  Version table:\n *** %s 100\n        100 /var/lib/dpkg/status\n' "$installed_version" "$installed_version" ;;
+        removed-no-candidate|linux-image-"$fixture_release:amd64") printf '  Candidate: (none)\n' ;;
+        outdated) printf '  Candidate: 2.0\n  Version table:\n     2.0 1001\n       1001 https://deb.debian.org/debian trixie/main amd64 Packages\n *** 1.0 100\n        100 /var/lib/dpkg/status\n' ;;
         vendor-only) printf '  Candidate: 2.0\n  Version table:\n     2.0 500\n        500 https://vendor.invalid stable/main amd64 Packages\n' ;;
+        pinned-at-installed) printf '  Candidate: 1.0\n  Version table:\n     2.0 -1\n        500 https://vendor.invalid stable/main amd64 Packages\n *** 1.0 100\n        100 /var/lib/dpkg/status\n' ;;
+        mixed-sources) printf '  Candidate: 1.0\n  Version table:\n *** 1.0 500\n        500 https://vendor.invalid stable/main amd64 Packages\n        100 /var/lib/dpkg/status\n' ;;
         "$fixture_meta")
           case "$fixture_meta_policy" in
             available) printf '  Candidate: 1.0\n  Version table:\n *** 1.0 1001\n       1001 https://deb.debian.org/debian trixie/main amd64 Packages\n' ;;
@@ -571,7 +580,7 @@ audit_debian_package official || fail 'seven-space Debian origin at priority 100
   apt-mark() {
     [[ $# == 1 && "$1" == showauto ]] || fail 'unexpected apt-mark call during audit'
     printf 'showauto\n' >>"$work/showauto-calls"
-    printf '%s\n' removed-from-sources removed-manual
+    printf '%s\n' removed-from-sources removed-manual removed-no-candidate
     [[ "$fixture_showauto" != failure ]]
   }
   collect_package_hints() {
@@ -584,10 +593,14 @@ audit_debian_package official || fail 'seven-space Debian origin at priority 100
   fixture_meta_policy=available fixture_showauto=success
   collect_package_hints >"$work/package-hints"
   grep -Fx $'B\tpackage\t'"linux-image-$fixture_release:amd64"$'\t'"当前正在运行的内核，不能删除；系统里没有内核元包 $fixture_meta，大版本升级后内核拿不到更新：请运行 apt-get install $fixture_meta 后重启" "$work/package-hints"
-  grep -Fx $'B\tpackage\tremoved-from-sources:amd64\t当前软件源里已没有这个包（多为系统大版本升级后遗留的旧包），不需要可用 [7] 系统清理' "$work/package-hints"
+  grep -Fx $'B\tpackage\tremoved-from-sources:amd64\t当前软件源里已没有这个包（多为系统大版本升级后遗留的旧包），不需要可用 [7] 系统清理' "$work/package-hints" ||
+    fail 'status-only automatic package was not classified as removed from sources'
   grep -Fx $'B\tpackage\tremoved-manual:i386\t当前软件源里已没有这个包（多为系统大版本升级后遗留的旧包）；它是手动安装的，[7] 不会删，不需要可运行 apt-get remove removed-manual:i386' "$work/package-hints"
+  grep -Fx $'B\tpackage\tremoved-no-candidate\t当前软件源里已没有这个包（多为系统大版本升级后遗留的旧包），不需要可用 [7] 系统清理' "$work/package-hints"
   grep -Fx $'B\tpackage\toutdated\t已安装版本不在当前软件源里，源里有 2.0：先运行 [6] 更新系统再看' "$work/package-hints"
-  grep -Fx $'B\tpackage\tvendor-only\t本地缓存不能证明已安装版本来自 Debian 官方源（包括缓存缺失或旧版本），请核实' "$work/package-hints"
+  for package in vendor-only pinned-at-installed mixed-sources; do
+    grep -Fx $'B\tpackage\t'"$package"$'\t本地缓存不能证明已安装版本来自 Debian 官方源（包括缓存缺失或旧版本），请核实' "$work/package-hints"
+  done
   (
     # shellcheck disable=SC2317 # Called indirectly by collect_security_audit.
     audit_preload_apt_policies() { return 1; }

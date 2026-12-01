@@ -4355,17 +4355,25 @@ audit_read_package_version() {
 }
 
 audit_apt_version_sources() {
-  printf '%s\n' "$2" | awk -v version="$1" '
+  printf '%s\n' "$2" | awk -v version="$1" -v scope="${3:-}" '
     /^[ ]*Version table:[ ]*$/ { in_table=1; selected=0; next }
     !in_table { next }
     /^ \*\*\* / || /^     [^[:space:]]/ {
+      versions++
       current=($1 == "***" ? $2 : $1)
       selected=((current "") == (version ""))
       next
     }
     /^       [ ]*-?[0-9]+([[:space:]]|$)/ { if (selected) print; next }
     { selected=0 }
+    END { if (scope == "single" && versions != 1) exit 1 }
   '
+}
+
+audit_apt_status_only_version() {
+  local sources
+  sources=$(audit_apt_version_sources "$1" "$2" single) || return 1
+  [[ "$sources" =~ ^[[:blank:]]*-?[0-9]+[[:blank:]]+/var/lib/dpkg/status$ ]]
 }
 
 audit_debian_official_sources() {
@@ -4746,7 +4754,7 @@ collect_security_audit() {
         fi
       elif audit_read_package_policy "$package" policy; then
         candidate=$(awk '$1 == "Candidate:" {print $2; exit}' <<<"$policy")
-        if [[ "$candidate" == '(none)' ]]; then
+        if [[ "$candidate" == '(none)' ]] || audit_apt_status_only_version "${AUDIT_PACKAGE_VERSIONS[$package]}" "$policy"; then
           package_detail='当前软件源里已没有这个包（多为系统大版本升级后遗留的旧包），不需要可用 [7] 系统清理'
           if [[ "$auto_state" == unread ]]; then
             if auto_packages=$(apt-mark showauto 2>/dev/null); then auto_state=known; else auto_state=failed; fi
@@ -5709,7 +5717,8 @@ cleanup_grub_kernel() {
       sub(/^[[:space:]]+/, "", distributor)
       sub(/[[:space:]]+$/, "", distributor)
       if (distributor == "GRUB_DISTRIBUTOR=`( . /etc/os-release && echo ${NAME} )`" ||
-          distributor == "GRUB_DISTRIBUTOR=`lsb_release -i -s 2> /dev/null || echo Debian`") next
+          distributor == "GRUB_DISTRIBUTOR=`lsb_release -i -s 2> /dev/null || echo Debian`" ||
+          distributor == "GRUB_DISTRIBUTOR=\"$(. /etc/os-release && echo ${NAME})\"") next
       unsafe=1
     }
     END { exit (unsafe || defaults > 1) }
