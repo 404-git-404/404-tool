@@ -25,6 +25,7 @@ GRUB
 [[ "$(cleanup_parse_grub "$grub_cfg")" == 6.12.2-amd64 ]]
 printf 'set default="saved"\n' >>"$grub_cfg"
 if cleanup_parse_grub "$grub_cfg"; then fail 'accepted a custom GRUB default'; fi
+[[ "$CLEANUP_KERNEL_REASON" == 'grub.cfg 不是标准布局' ]]
 printf '3 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n' >"$test_dir/unsafe-plan"
 if cleanup_apt_plan "$(cat "$test_dir/unsafe-plan")"; then fail 'accepted package upgrades'; fi
 
@@ -34,7 +35,7 @@ if cleanup_apt_plan "$(cat "$test_dir/unsafe-plan")"; then fail 'accepted packag
   root="$test_dir/trixie"
   boot="$root/boot"
   mkdir -p "$root/etc/default/grub.d" "$root/proc" "$boot/grub"
-  sed "s|/etc/default/grub|$root/etc/default/grub|g; s|/proc/cmdline|$root/proc/cmdline|g; s|/sys/firmware/efi|$root/sys/firmware/efi|g" \
+  sed "/CLEANUP_KERNEL_REASON=/! s|/etc/default/grub.d/|$root/etc/default/grub.d/|; s| /etc/default/grub | $root/etc/default/grub |; s|/proc/cmdline|$root/proc/cmdline|g; s|/sys/firmware/efi|$root/sys/firmware/efi|g" \
     "$repo/debian-init.sh" >"$root/installer"
   bash -s "$root" <<'TEST'
   set -Eeuo pipefail
@@ -101,7 +102,9 @@ GRUB
   dpkg-query() {
     case "$1:${3:-}" in
       -W:grub-pc) echo installed ;;
-      -W:linux-image-\*) printf 'ii linux-image-%s\n' "${installed_releases[@]}" ;;
+      -W:linux-image-\*)
+        printf 'ii linux-image-%s\n' "${installed_releases[@]}"
+        printf 'ii linux-image-amd64\nrc linux-image-6.12.1-amd64\n' ;;
       *) [[ "$1" == -L ]] || fail "unexpected dpkg-query arguments: $*"
          printf '/boot/vmlinuz-%s\n' "${2#linux-image-}" ;;
     esac
@@ -111,7 +114,14 @@ GRUB
     echo image >"$boot/vmlinuz-$release"
     echo initrd >"$boot/initrd.img-$release"
   done
+  touch "$root/etc/default/grub.d/cloud.cfg"
+  installed_releases=(6.12.118+deb13-amd64)
+  cleanup_old_kernels
+  [[ "$CLEANUP_RESULT" == '无需清理（只有当前内核）' ]] || fail "$CLEANUP_RESULT"
   installed_releases=(6.12.{117,118}+deb13-amd64)
+  cleanup_old_kernels
+  [[ "$CLEANUP_RESULT" == '跳过（无法可靠确认当前、默认或备用内核：/etc/default/grub.d 下有额外配置）' ]] || fail "$CLEANUP_RESULT"
+  rm "$root/etc/default/grub.d/cloud.cfg"
   cleanup_old_kernels
   [[ "$CLEANUP_RESULT" == '无需清理（仅保留当前、默认与备用内核）' ]] || fail "$CLEANUP_RESULT"
   installed_releases=(6.12.{116,117,118}+deb13-amd64)
@@ -123,13 +133,24 @@ GRUB
   [[ "$(cleanup_old_kernel_candidates)" == linux-image-6.12.116+deb13-amd64 ]] || fail 'stock Bookworm distributor was rejected'
   sed -i 's/lsb_release -i -s/echo custom/' "$root/etc/default/grub"
   cleanup_old_kernels
-  [[ "$CLEANUP_RESULT" == '跳过（无法可靠确认当前、默认或备用内核）' ]] || fail 'accepted a custom GRUB distributor'
+  [[ "$CLEANUP_RESULT" == '跳过（无法可靠确认当前、默认或备用内核：/etc/default/grub 不是标准写法）' ]] || fail 'accepted a custom GRUB distributor'
+
+  sed '/^GRUB_DISTRIBUTOR=/d' "$root/trixie-defaults" >"$root/defaults-without-distributor"
+  distributor='GRUB_DISTRIBUTOR="$(. /etc/os-release && echo ${NAME})"'
+  { cat "$root/defaults-without-distributor"; printf '  %s  \n' "$distributor"; } >"$root/etc/default/grub"
+  [[ "$(cleanup_old_kernel_candidates)" == linux-image-6.12.116+deb13-amd64 ]] || fail 'cloud image GRUB distributor was rejected'
+  for variant in "$distributor; true" 'GRUB_DISTRIBUTOR="$(. /etc/os-release && printf ${NAME})"'; do
+    { cat "$root/defaults-without-distributor"; printf '%s\n' "$variant"; } >"$root/etc/default/grub"
+    cleanup_old_kernels
+    [[ "$CLEANUP_RESULT" == '跳过（无法可靠确认当前、默认或备用内核：/etc/default/grub 不是标准写法）' ]] ||
+      fail "accepted GRUB distributor variant: $variant"
+  done
   cp "$root/trixie-defaults" "$root/etc/default/grub"
 
   cp "$boot/grub/grub.cfg" "$root/grub.cfg.orig"
   sed -i 's|/30_uefi-firmware |/30_unknown |g' "$boot/grub/grub.cfg"
   cleanup_old_kernels
-  [[ "$CLEANUP_RESULT" == '跳过（无法可靠确认当前、默认或备用内核）' ]] || fail 'accepted a menuentry in a foreign stanza'
+  [[ "$CLEANUP_RESULT" == '跳过（无法可靠确认当前、默认或备用内核：grub.cfg 不是标准布局）' ]] || fail 'accepted a menuentry in a foreign stanza'
   {
     sed -n '/^### BEGIN .*\/30_uefi-firmware/,/^### END .*\/30_uefi-firmware/p' "$root/grub.cfg.orig"
     cat "$root/grub.cfg.orig"
@@ -140,7 +161,7 @@ GRUB
     local scenario=$1 edit=$2
     sed "$edit" "$root/grub.cfg.orig" >"$boot/grub/grub.cfg"
     cleanup_old_kernels
-    [[ "$CLEANUP_RESULT" == '跳过（无法可靠确认当前、默认或备用内核）' ]] || fail "accepted $scenario"
+    [[ "$CLEANUP_RESULT" == '跳过（无法可靠确认当前、默认或备用内核：grub.cfg 不是标准布局）' ]] || fail "accepted $scenario"
   }
   expect_unsafe_grub 'firmware submenu' "/UEFI Firmware Settings/s/menuentry/submenu/"
   expect_unsafe_grub 'empty 10_linux' '/^### BEGIN .*\/10_linux ###$/,/^### END .*\/10_linux ###$/ { /^### /!d; }'
@@ -176,54 +197,135 @@ TEST
     echo initrd >"$test_dir/boot/initrd.img-$release"
   done
   [[ "$(cleanup_old_kernel_candidates "$test_dir/boot" "$test_dir/modules")" == linux-image-6.12.0-amd64 ]]
-  cleanup_grub_kernel() { return 1; }
+  cleanup_grub_kernel() { CLEANUP_KERNEL_REASON='unknown boot setup'; return 1; }
   if cleanup_old_kernel_candidates "$test_dir/boot" "$test_dir/modules"; then fail 'accepted unknown boot setup'; fi
+  [[ "$CLEANUP_KERNEL_REASON" == 'unknown boot setup' ]]
 )
 
-for scenario in yes no kernel critical changed; do
+(
+  dpkg-query() {
+    case "$1:${*: -1}" in
+      -W:missing) return 1 ;;
+      -W:essential) echo 'installed|yes|' ;;
+      -W:protected) echo 'installed||yes' ;;
+      -W:unpacked) echo 'unpacked||' ;;
+      -W:*) echo 'installed||' ;;
+      -L:missing-files) return 1 ;;
+      -L:admin) echo /usr/sbin/fixture ;;
+      -L:service) echo /usr/lib/systemd ;;
+      -L:libaio1) printf '/usr/lib/libaio.so.1\n' ;;
+      -L:postgresql-common) printf '/usr/share/postgresql-common\n' ;;
+      -L:python-fixture) printf '/etc/fixture.conf\n/var/lib/fixture\n/root/fixture\n/home/fixture\n' ;;
+      --control-list:libaio1) printf 'md5sums\ntriggers\n' ;;
+      --control-list:python-fixture) printf 'md5sums\nprerm\n' ;;
+      *) fail "unexpected dpkg-query arguments: $*" ;;
+    esac
+  }
+  cleanup_autoremove_safe libaio1 || fail "$CLEANUP_BLOCK_REASON"
+  cleanup_autoremove_safe python-fixture || fail "$CLEANUP_BLOCK_REASON"
+  expect_protected() {
+    if cleanup_autoremove_safe "$1"; then fail "could remove $1"; fi
+    [[ "$CLEANUP_BLOCK_REASON" == "$2" ]] || fail "$1: $CLEANUP_BLOCK_REASON"
+  }
+  expect_protected missing '无法读取包信息'
+  expect_protected missing-files '无法读取包信息'
+  for package in essential protected unpacked; do expect_protected "$package" 'Essential/Protected 包'; done
+  for package in ifupdown2:amd64 network-manager cloud-guest-utils cloud-initramfs-fixture; do
+    expect_protected "$package" '属于受保护类别'
+  done
+  for package in zstd busybox-static dracut-core postgresql-15 tzdata shim-signed; do
+    expect_protected "$package" '属于受保护类别'
+  done
+  if ! cleanup_autoremove_safe postgresql-common; then
+    [[ "$CLEANUP_BLOCK_REASON" != '属于受保护类别' ]] || fail 'postgresql-common was blocked by name'
+  fi
+  for package in admin service; do expect_protected "$package" '会向启动、内核模块、服务或系统管理目录安装文件'; done
+)
+
+for scenario in yes no all-protected partial collateral incomplete changed; do
   (
     trace="$test_dir/$scenario"
+    previews="$test_dir/$scenario-previews"
     : >"$trace"
+    : >"$previews"
     case "$scenario" in
-      kernel) pkg=linux-image-6.12.1-amd64 ;;
-      critical) pkg=openssh-server ;;
-      *) pkg=libfixture ;;
+      all-protected) proposed=(linux-image-6.12.1-amd64 openssh-server); allowed=() ;;
+      partial|collateral|incomplete) proposed=(libaio1 ifupdown2 python-fixture); allowed=(libaio1 python-fixture) ;;
+      *) proposed=(libaio1); allowed=(libaio1) ;;
     esac
     apt-get() {
-      case "$2" in
-        autoremove) printf 'Remv %s [1]\n' "$pkg" ;;
-        remove)
-          printf 'Remv %s [1]\n' "$pkg"
-          if [[ "$scenario" == changed ]]; then printf 'Inst unexpected (1)\n'; fi ;;
+      local -a plan_packages
+      case "$1 ${2:-}" in
+        '-s autoremove') plan_packages=("${proposed[@]}") ;;
+        '-s -o')
+          [[ "$3 $4 $5" == 'APT::Get::AutomaticRemove=false remove --' ]] || fail 'remove simulation must disable automatic removal'
+          [[ "${*:6}" == "${allowed[*]}" && ${#allowed[@]} -gt 0 ]] || fail 'simulated the wrong subset'
+          printf 'remove\n' >>"$previews"
+          plan_packages=("${@:6}")
+          case "$scenario" in
+            partial) plan_packages=(python-fixture libaio1) ;;
+            collateral) plan_packages+=(ifupdown2) ;;
+            incomplete) plan_packages=(libaio1) ;;
+            changed) if grep -Fxq prompt "$trace"; then printf 'Inst unexpected (1)\n'; fi ;;
+          esac ;;
         *) fail "unexpected apt arguments: $*" ;;
       esac
-      printf '0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.\n'
+      printf 'Remv %s [1]\n' "${plan_packages[@]}"
+      printf '0 upgraded, 0 newly installed, %s to remove and 0 not upgraded.\n' "${#plan_packages[@]}"
     }
-    apt-mark() { [[ "$1" == showauto ]]; printf '%s\n' "$pkg"; }
+    apt-mark() { [[ "$1" == showauto ]]; printf '%s\n' "${allowed[@]}"; }
     dpkg-query() {
       case "$1:${2:-}" in
-        -W:-f=*) printf 'installed|||optional|libs' ;;
-        -W:--) printf '%s\t1\n' "$pkg" ;;
+        -W:-f=*) printf 'installed||' ;;
+        -W:--) printf '%s\t1\n' "${@:3}" ;;
         -L:--) printf '/usr/lib/libfixture.so\n' ;;
-        --control-list:*) printf 'md5sums\n' ;;
         *) return 1 ;;
       esac
     }
     dpkg() {
       if [[ "$1" == --audit ]]; then return 0; fi
-      [[ "$1" == --remove && "$2" == -- && "$3" == libfixture && $# == 3 ]] || fail 'unsafe dpkg operation'
+      [[ "$1" == --remove && "$2" == -- && "${*:3}" == "${allowed[*]}" && ${#allowed[@]} -gt 0 ]] || fail 'unsafe dpkg operation'
       echo removed >>"$trace"
     }
     ask_yes_no() { [[ "$2" == false ]] || fail 'package removal must default to N'; echo prompt >>"$trace"; [[ "$scenario" != no ]]; }
     cleanup_orphan_packages >"$test_dir/preview"
-    grep -Fq "Remv $pkg [1]" "$test_dir/preview"
+    for package in "${proposed[@]}"; do grep -Fxq "Remv $package [1]" "$test_dir/preview"; done
     case "$scenario" in
-      yes) [[ "$CLEANUP_RESULT" == 已清理 ]]; grep -Fxq removed "$trace" ;;
-      no) [[ "$CLEANUP_RESULT" == 用户跳过 ]]; [[ "$(cat "$trace")" == prompt ]] ;;
-      kernel|critical) [[ "$CLEANUP_RESULT" == 跳过* && ! -s "$trace" ]] ;;
+      yes) [[ "$CLEANUP_RESULT" == '已清理 1 个' && $(wc -l <"$previews") == 2 ]]; grep -Fxq removed "$trace" ;;
+      no) [[ "$CLEANUP_RESULT" == 用户跳过 && $(wc -l <"$previews") == 1 ]]; [[ "$(cat "$trace")" == prompt ]] ;;
+      all-protected) [[ "$CLEANUP_RESULT" == '跳过（全部 2 个候选都受保护）' && ! -s "$trace" ]] ;;
+      partial)
+        [[ "$CLEANUP_RESULT" == '已清理 2 个，受保护跳过 1 个' ]]; grep -Fxq removed "$trace"
+        sed -n '/^以下包受保护，本次不删除：/,$p' "$test_dir/preview"
+        grep -Fxq '  - ifupdown2（属于受保护类别）' "$test_dir/preview"
+        grep -Fxq '将删除 2 个无用软件包：' "$test_dir/preview"
+        grep -Fxq '提示：APT 看不到包管理器之外的程序（/usr/local、自建 venv 等）；若它们还在用上面的旧库或旧 Python，请选「否」' "$test_dir/preview"
+        printf '%s\n' "$CLEANUP_RESULT" ;;
+      collateral|incomplete) [[ "$CLEANUP_RESULT" == '跳过（只删除未受保护的包时，APT 计划会连带其他包）' && ! -s "$trace" ]] ;;
       changed) [[ "$CLEANUP_RESULT" == 失败* && "$(cat "$trace")" == prompt ]] ;;
     esac
   )
+done
+
+sed "s|^readonly BACKUP_ROOT=.*|readonly BACKUP_ROOT='$test_dir/exit-backups'|" "$repo/debian-init.sh" >"$test_dir/exit-installer"
+for scenario in empty previous nonempty; do
+  status=0
+  bash -s "$test_dir" "$scenario" <<'TEST' || status=$?
+  source "$1/exit-installer"
+  BACKUP_DIR="$BACKUP_ROOT/current"
+  mkdir -p "$BACKUP_DIR"
+  case "$2" in
+    previous) touch "$BACKUP_ROOT/previous" ;;
+    nonempty) touch "$BACKUP_DIR/config" ;;
+  esac
+  exit 4
+TEST
+  [[ "$status" == 4 ]] || fail 'EXIT cleanup changed the exit status'
+  case "$scenario" in
+    empty) [[ ! -e "$test_dir/exit-backups" ]] ;;
+    previous) [[ ! -e "$test_dir/exit-backups/current" && -f "$test_dir/exit-backups/previous" ]] ;;
+    nonempty) [[ -f "$test_dir/exit-backups/current/config" ]] ;;
+  esac
 done
 
 [[ "$(format_mib 0)" == '0 MiB' ]]
