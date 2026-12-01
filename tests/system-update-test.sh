@@ -180,7 +180,8 @@ done
 set +e
 (
   set -e
-  DO_FULL_UPGRADE=true PRESERVE_SSH=false UPDATE_TEMP_HOLDS=()
+  PRESERVE_SSH=false UPDATE_TEMP_HOLDS=()
+  parse_args --update-only --full-upgrade
   trap 'printf "%s\n" "${UPDATE_TEMP_HOLDS[@]}" >"$work/hold-state"' EXIT
   # shellcheck disable=SC2317 # Invoked by the sourced update function.
   wait_for_package_manager() { :; }
