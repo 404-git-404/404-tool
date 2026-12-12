@@ -4237,6 +4237,33 @@ security_updates_enabled() {
     security_update_units_unmasked apt-daily.service apt-daily-upgrade.service
 }
 
+wait_apt_daily_jobs() {
+  local unit state running start='' remaining
+  # Persistent timers may trigger a missed run immediately after enable --now.
+  sleep 2
+  while true; do
+    running=false
+    for unit in apt-daily.service apt-daily-upgrade.service; do
+      state=$(systemctl is-active "$unit" 2>/dev/null || true)
+      case "$state" in active|activating|reloading) running=true ;; esac
+    done
+    if [[ "$running" == false ]]; then
+      if [[ -n "$start" ]]; then log "自动更新补跑已结束（等待 $((SECONDS - start)) 秒）"; fi
+      return 0
+    fi
+    if [[ -z "$start" ]]; then
+      start=$SECONDS
+      log '自动更新正在补跑（apt-daily），等它结束后继续…'
+    fi
+    remaining=$((APT_WAIT_MAX - (SECONDS - start)))
+    if (( remaining <= 0 )); then
+      warn "自动更新补跑超过 ${APT_WAIT_MAX} 秒仍未结束，继续执行；后续 apt 操作会等待锁"
+      return 0
+    fi
+    sleep "$((remaining < 2 ? remaining : 2))"
+  done
+}
+
 configure_security_updates() {
   CURRENT_STEP='配置自动安全更新'
   [[ "$AUTO_SECURITY" == true ]] || { log '未选择自动安全更新，保留现状。'; return 0; }
@@ -4286,6 +4313,7 @@ configure_security_updates() {
   systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
   { systemctl is-active --quiet apt-daily.timer && systemctl is-active --quiet apt-daily-upgrade.timer; } ||
     die '自动安全更新定时器启动失败，请检查 systemctl status apt-daily.timer apt-daily-upgrade.timer。'
+  wait_apt_daily_jobs
   security_updates_enabled || die '自动安全更新开机自启验证失败。'
 }
 
