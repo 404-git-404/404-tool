@@ -63,8 +63,6 @@ sed -e "s|^readonly AUDIT_ROOT=.*|readonly AUDIT_ROOT='$root'|" \
   -e "s|^readonly CF_TIMER=.*|readonly CF_TIMER='$root/etc/systemd/system/vps-init-cloudflare-8443.timer'|" \
   -e "s|^readonly BACKUP_ROOT=.*|readonly BACKUP_ROOT='$work/hardening-backups'|"   -e "s|^readonly CLOUD_DISABLED_FLAG=.*|readonly CLOUD_DISABLED_FLAG='$root/etc/cloud/cloud-init.disabled'|"   -e "s|/root/vps-hardening-|$work/vps-hardening-|" \
   -e "s|/dev/tty|$work/tty|g" "$repo/debian-init.sh" >"$work/installer"
-# The wait limit is readonly once the installer has been sourced.
-VPS_INIT_APT_WAIT=5
 # shellcheck disable=SC1091
 source "$work/installer"
 # Keep the installer's own IFS (newline and tab only): word-splitting bugs must show up
@@ -117,11 +115,6 @@ apt_get() {
 declare -A update_state=()
 updates_enabled=false unmask_fails=false
 double_mask='' runtime_stuck=false
-# shellcheck disable=SC2317 # Called by wait_apt_daily_jobs.
-sleep() {
-  printf 'sleep %s\n' "$1" >>"$trace"
-  SECONDS=$((SECONDS + $1))
-}
 # shellcheck disable=SC2317 # Called by the sourced security update functions.
 systemctl() {
   local IFS=' ' unit state runtime=false
@@ -153,33 +146,19 @@ systemctl() {
       done ;;
     reset-failed) : ;;
     enable) updates_enabled=true ;;
-    is-active)
-      if [[ "$2" == --quiet ]]; then
-        [[ "$updates_enabled" == true && "$3" != "${inactive_timer:-}" ]]
-      else
-        case "${daily_scenario:-idle}:$2:$SECONDS" in
-          transient:apt-daily.service:2) echo activating; return 3 ;;
-          transient:apt-daily.service:4|timeout:apt-daily-upgrade.service:*) echo active ;;
-          *) echo inactive; return 3 ;;
-        esac
-      fi ;;
+    start) [[ "${timer_failure:-}" != start ]] ;;
+    is-active) [[ "$2" == --quiet && "$3" != "${timer_failure:-}" ]] ;;
     *) fail "unexpected systemctl $*" ;;
   esac
 }
-timer_start_calls=(
-  'reset-failed apt-daily.timer apt-daily-upgrade.timer'
-  'enable --now apt-daily.timer apt-daily-upgrade.timer'
-  'is-active --quiet apt-daily.timer'
-  'is-active --quiet apt-daily-upgrade.timer'
-  'sleep 2'
-  'is-active apt-daily.service'
-  'is-active apt-daily-upgrade.service'
+timer_config_calls=(
+  'enable apt-daily.timer apt-daily-upgrade.timer'
   'is-enabled --quiet apt-daily.timer'
   'is-enabled --quiet apt-daily-upgrade.timer'
 )
 configure_security_updates >"$work/security-unmasked" 2>&1
-diff -u <(printf '%s\n' install "${timer_start_calls[@]}") \
-  <(grep -E '^(install|reset-failed|enable|is-active|sleep|is-enabled --quiet)' "$trace")
+diff -u <(printf '%s\n' install "${timer_config_calls[@]}") \
+  <(grep -E '^(install|reset-failed|enable|start|is-active|is-enabled --quiet)' "$trace")
 if grep -Eq '^unmask|解除屏蔽' "$trace" "$work/security-unmasked"; then fail 'tried to unmask regular units'; fi
 config=$(apt-config dump)
 grep -Fq 'origin=Debian,codename=${distro_codename}-security,label=Debian-Security' <<<"$config"
@@ -197,35 +176,6 @@ configure_security_updates
 cmp "$SECURITY_APT_CONF" "$work/expected-policy"
 cmp "$BACKUP_DIR/files$SECURITY_APT_CONF" "$work/legacy-policy"
 
-for daily_scenario in idle transient timeout; do
-  (
-    # Simulate elapsed time independently of the test runner's clock.
-    unset SECONDS
-    SECONDS=0
-    : >"$trace"
-    output="$work/daily-$daily_scenario"
-    if [[ "$daily_scenario" == timeout ]]; then
-      configure_security_updates >"$output" 2>&1
-    else
-      wait_apt_daily_jobs >"$output" 2>&1
-    fi
-    case "$daily_scenario" in
-      idle)
-        [[ ! -s "$output" && "$SECONDS" == 2 ]] || fail 'idle jobs produced output or waited beyond the initial delay'
-        echo 'PASS: idle apt-daily jobs returned silently after the initial 2 seconds' ;;
-      transient)
-        diff -u <(printf '%s\n' '[INFO] 自动更新正在补跑（apt-daily），等它结束后继续…' \
-          '[INFO] 自动更新补跑已结束（等待 4 秒）') "$output"
-        cat "$output" ;;
-      timeout)
-        [[ "$SECONDS" == 7 ]] || fail 'apt-daily wait did not respect the 5-second limit'
-        grep -Fx '[WARN] 自动更新补跑超过 5 秒仍未结束，继续执行；后续 apt 操作会等待锁' "$output"
-        grep -Fx 'is-enabled --quiet apt-daily-upgrade.timer' "$trace" ;;
-    esac
-  )
-done
-unset daily_scenario
-
 (
   masked_units='unattended-upgrades.service apt-daily.service apt-daily-upgrade.service apt-daily.timer apt-daily-upgrade.timer'
   update_state=([unattended-upgrades.service]=masked [apt-daily.service]=masked [apt-daily-upgrade.service]=masked
@@ -234,9 +184,8 @@ unset daily_scenario
   configure_security_updates >"$work/security-masked" 2>&1
   grep -Fx "[WARN] 商家镜像屏蔽了自动更新服务，按你的选择解除屏蔽：$masked_units" "$work/security-masked"
   grep -Fx "[INFO] 已解除屏蔽：$masked_units（如需恢复：systemctl mask $masked_units）" "$work/security-masked"
-  diff -u <(printf '%s\n' "unmask -- $masked_units" install "${timer_start_calls[@]}") \
-    <(grep -E '^(unmask|install|reset-failed|enable|is-active|sleep|is-enabled --quiet)' "$trace")
-  grep -E '^(reset-failed|enable|is-active)' "$trace"
+  diff -u <(printf '%s\n' "unmask -- $masked_units" install "${timer_config_calls[@]}") \
+    <(grep -E '^(unmask|install|reset-failed|enable|start|is-active|is-enabled --quiet)' "$trace")
 )
 (
   update_state=([apt-daily-upgrade.service]=masked)
@@ -281,8 +230,8 @@ if grep -Fxq install "$trace"; then fail 'installed with a remaining runtime mas
   update_state=([apt-daily-upgrade.timer]=masked-runtime)
   : >"$trace"
   configure_security_updates >"$work/security-runtime" 2>&1
-  diff -u <(printf '%s\n' 'unmask --runtime -- apt-daily-upgrade.timer' install "${timer_start_calls[@]}") \
-    <(grep -E '^(unmask|install|reset-failed|enable|is-active|sleep|is-enabled --quiet)' "$trace")
+  diff -u <(printf '%s\n' 'unmask --runtime -- apt-daily-upgrade.timer' install "${timer_config_calls[@]}") \
+    <(grep -E '^(unmask|install|reset-failed|enable|start|is-active|is-enabled --quiet)' "$trace")
 )
 : >"$trace"
 expect_bash_failure '步骤“配置自动安全更新”：解除自动更新服务的屏蔽失败，请检查 systemctl 输出。' '
@@ -293,22 +242,32 @@ expect_bash_failure '步骤“配置自动安全更新”：解除自动更新�
 grep -Fxq 'unmask -- unattended-upgrades.service' "$trace"
 if grep -Fxq install "$trace"; then fail 'installed after unmask failure'; fi
 (
-  for inactive_timer in apt-daily.timer apt-daily-upgrade.timer; do
-    if run_in_bash 'configure_security_updates' >"$work/inactive-timer" 2>&1; then
-      fail "accepted inactive $inactive_timer"
-    fi
-    grep -Fx '[ERROR] 步骤“配置自动安全更新”：自动安全更新定时器启动失败，请检查 systemctl status apt-daily.timer apt-daily-upgrade.timer。' "$work/inactive-timer"
+  : >"$trace"
+  start_security_update_timers >"$work/timers-started" 2>&1
+  [[ "$CURRENT_STEP" == '启动自动安全更新定时器' ]]
+  diff -u <(printf '%s\n' 'reset-failed apt-daily.timer apt-daily-upgrade.timer' \
+    'start apt-daily.timer apt-daily-upgrade.timer' 'is-active --quiet apt-daily.timer' \
+    'is-active --quiet apt-daily-upgrade.timer') "$trace"
+  cat "$trace"
+  grep -Fx '[INFO] 已启动自动安全更新定时器（apt-daily.timer、apt-daily-upgrade.timer）。' "$work/timers-started"
+
+  for timer_failure in start apt-daily.timer apt-daily-upgrade.timer; do
+    : >"$trace"
+    start_security_update_timers >"$work/timers-failed" 2>&1
+    grep -Fxq 'start apt-daily.timer apt-daily-upgrade.timer' "$trace"
+    printf 'Failure fixture: %s\n' "$timer_failure"
+    grep -Fx '[WARN] 自动安全更新定时器未能立即启动，重启后会自动启动；也可手动运行 systemctl start apt-daily.timer apt-daily-upgrade.timer' "$work/timers-failed"
   done
 )
 update_state=([apt-daily.timer]=masked [apt-daily-upgrade.timer]=masked-runtime)
 AUTO_SECURITY=false
 : >"$trace"
 configure_security_updates
+start_security_update_timers
 [[ ! -s "$trace" ]] || fail 'opt out changed configuration'
 AUTO_SECURITY=true
 unset APT_CONFIG
 unset update_state
-unset -f sleep
 
 # Real keys exist only in a temporary fixture; no credentials are committed.
 other_comment='fixture  operator；rotation'

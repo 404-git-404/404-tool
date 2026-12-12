@@ -4237,33 +4237,6 @@ security_updates_enabled() {
     security_update_units_unmasked apt-daily.service apt-daily-upgrade.service
 }
 
-wait_apt_daily_jobs() {
-  local unit state running start='' remaining
-  # Persistent timers may trigger a missed run immediately after enable --now.
-  sleep 2
-  while true; do
-    running=false
-    for unit in apt-daily.service apt-daily-upgrade.service; do
-      state=$(systemctl is-active "$unit" 2>/dev/null || true)
-      case "$state" in active|activating|reloading) running=true ;; esac
-    done
-    if [[ "$running" == false ]]; then
-      if [[ -n "$start" ]]; then log "自动更新补跑已结束（等待 $((SECONDS - start)) 秒）"; fi
-      return 0
-    fi
-    if [[ -z "$start" ]]; then
-      start=$SECONDS
-      log '自动更新正在补跑（apt-daily），等它结束后继续…'
-    fi
-    remaining=$((APT_WAIT_MAX - (SECONDS - start)))
-    if (( remaining <= 0 )); then
-      warn "自动更新补跑超过 ${APT_WAIT_MAX} 秒仍未结束，继续执行；后续 apt 操作会等待锁"
-      return 0
-    fi
-    sleep "$((remaining < 2 ? remaining : 2))"
-  done
-}
-
 configure_security_updates() {
   CURRENT_STEP='配置自动安全更新'
   [[ "$AUTO_SECURITY" == true ]] || { log '未选择自动安全更新，保留现状。'; return 0; }
@@ -4309,12 +4282,22 @@ configure_security_updates() {
     die '自动安全更新来源验证失败，请检查其他 APT 配置。'
   grep -Fxq 'Unattended-Upgrade::Automatic-Reboot "false";' <<<"$effective" || die '禁止自动重启的配置未生效。'
   grep -Fxq 'Unattended-Upgrade::Mail "";' <<<"$effective" || die '禁止邮件的配置未生效。'
-  systemctl reset-failed apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
-  systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
-  { systemctl is-active --quiet apt-daily.timer && systemctl is-active --quiet apt-daily-upgrade.timer; } ||
-    die '自动安全更新定时器启动失败，请检查 systemctl status apt-daily.timer apt-daily-upgrade.timer。'
-  wait_apt_daily_jobs
+  systemctl enable apt-daily.timer apt-daily-upgrade.timer
   security_updates_enabled || die '自动安全更新开机自启验证失败。'
+}
+
+start_security_update_timers() {
+  [[ "$AUTO_SECURITY" == true ]] || return 0
+  CURRENT_STEP='启动自动安全更新定时器'
+  systemctl reset-failed apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
+  if systemctl start apt-daily.timer apt-daily-upgrade.timer &&
+     systemctl is-active --quiet apt-daily.timer &&
+     systemctl is-active --quiet apt-daily-upgrade.timer; then
+    log '已启动自动安全更新定时器（apt-daily.timer、apt-daily-upgrade.timer）。'
+  else
+    warn '自动安全更新定时器未能立即启动，重启后会自动启动；也可手动运行 systemctl start apt-daily.timer apt-daily-upgrade.timer'
+  fi
+  return 0
 }
 
 check_boot_services() {
@@ -8277,6 +8260,7 @@ main() {
   fi
   remove_legacy_network_stack_state
   run_safe_cleanup
+  start_security_update_timers
   check_boot_services
   print_report
 }

@@ -246,6 +246,8 @@ check_preserved_ssh_network_mode() (
   collect_swap_choice() { :; }
   update_system_and_tools() { :; }
   configure_security_updates() { :; }
+  # shellcheck disable=SC2317 # Called by the sourced initializer.
+  start_security_update_timers() { :; }
   check_boot_services() { :; }
   ipv4_https_works() { :; }
   configure_chrony() { :; }

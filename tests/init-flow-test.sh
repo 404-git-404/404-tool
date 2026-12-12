@@ -165,6 +165,7 @@ for scenario in port22 default custom-port preserve reuse missing-keygen existin
     configure_fail2ban() { execute fail2ban; }
     remove_legacy_network_stack_state() { execute legacy-state; }
     run_safe_cleanup() { execute cleanup; }
+    start_security_update_timers() { execute start-timers; }
     print_report() { execute report; }
     if [[ "$scenario" == ipv6-guard ]]; then SSH_CONNECTION='2001:db8::1 12345 2001:db8::2 22'; else unset SSH_CONNECTION; fi
     args=()
@@ -205,7 +206,7 @@ for scenario in port22 default custom-port preserve reuse missing-keygen existin
       esac ;;
   esac
   if [[ "$scenario" == custom-base || "$scenario" == base ]]; then
-    if grep -Eq '^execute (ssh|ufw|printk|key|network|smartdns|singbox|cleanup|legacy-state)$' "$trace"; then fail 'base-only changed components'; fi
+    if grep -Eq '^execute (ssh|ufw|printk|key|network|smartdns|singbox|cleanup|start-timers|legacy-state)$' "$trace"; then fail 'base-only changed components'; fi
   fi
   case "$scenario" in
     base|custom-base|multi-cancel|ipv6-guard|cancel) ;;
@@ -215,7 +216,8 @@ for scenario in port22 default custom-port preserve reuse missing-keygen existin
       if [[ "$scenario" != preserve ]]; then
         awk '/^execute ufw$/ {getline; found=($0 == "execute printk")} END {exit !found}' "$trace" || fail 'printk must follow UFW'
       fi
-      [[ "$(tail -n 4 "$trace")" == $'execute legacy-state\nexecute cleanup\nexecute boot-check\nexecute report' ]] || fail 'legacy-state, cleanup, boot check, report order'
+      [[ "$(tail -n 5 "$trace")" == $'execute legacy-state\nexecute cleanup\nexecute start-timers\nexecute boot-check\nexecute report' ]] ||
+        fail 'expected cleanup, timer start, boot check and report in order'
       ;;
   esac
   if grep -Fq 'prompt 是否卸载 QEMU Guest Agent？' "$trace"; then fail "$scenario asked about QGA"; fi
