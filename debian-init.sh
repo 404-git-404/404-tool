@@ -4228,7 +4228,25 @@ security_updates_enabled() {
 }
 
 configure_security_updates() {
+  CURRENT_STEP='配置自动安全更新'
   [[ "$AUTO_SECURITY" == true ]] || { log '未选择自动安全更新，保留现状。'; return 0; }
+  local unit status masked_units='' unmask_error='解除自动更新服务的屏蔽失败，请检查 systemctl 输出。'
+  local -a masked=() masked_runtime=()
+  for unit in unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer; do
+    status=$(systemctl is-enabled "$unit" 2>/dev/null || true)
+    case "$status" in
+      masked) masked+=("$unit") ;;
+      masked-runtime) masked_runtime+=("$unit") ;;
+      *) continue ;;
+    esac
+    masked_units+="${masked_units:+ }$unit"
+  done
+  if [[ -n "$masked_units" ]]; then
+    warn "商家镜像屏蔽了自动更新服务，按你的选择解除屏蔽：$masked_units"
+    if (( ${#masked[@]} )); then systemctl unmask -- "${masked[@]}" || die "$unmask_error"; fi
+    if (( ${#masked_runtime[@]} )); then systemctl unmask --runtime -- "${masked_runtime[@]}" || die "$unmask_error"; fi
+    log "已解除屏蔽：$masked_units（如需恢复：systemctl mask $masked_units）"
+  fi
   ensure_dir "${SECURITY_APT_CONF%/*}"
   hardening_backup "$SECURITY_APT_CONF"
   write_security_update_policy >"$TMP_DIR/security-policy"
@@ -4261,6 +4279,9 @@ check_boot_services() {
       result='保留 SSH：只报告'
     elif [[ "$unit" == ssh.service ]] && systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
       result='检测到 ssh.socket 自启：只报告，避免冲突'
+    elif [[ "$AUTO_SECURITY" != true && "$unit" =~ ^apt-daily(-upgrade)?\.timer$ &&
+            ( "$before" == masked || "$before" == masked-runtime ) ]]; then
+      result='已被屏蔽（未选自动安全更新，保留现状）'
     else
       if [[ "$unit" == sing-box.service ]]; then configure_singbox_boot_gate; fi
       if [[ "$before" != enabled ]]; then
@@ -4491,7 +4512,8 @@ audit_regular_key_path() {
 }
 
 audit_keys() {
-  local file line fp comment recorded count owner mode ownership state
+  local file line fp comment key_type key_info recorded count owner mode ownership state
+  local key_info_pattern='^[0-9]+[[:blank:]]+[^[:blank:]]+[[:blank:]](.*)[[:blank:]]\(([^()]*)\)$'
   state=$(trusted_keys_state_path)
   for file in "$AUDIT_ROOT"/root/.ssh/authorized_keys "$AUDIT_ROOT"/home/*/.ssh/authorized_keys; do
     [[ -e "$file" || -L "$file" ]] || continue
@@ -4509,15 +4531,21 @@ audit_keys() {
       fp=$(ssh_public_key_fingerprints < <(printf '%s\n' "$line")) || continue
       [[ -n "$fp" ]] || continue
       [[ -z "$AUDIT_SESSION_KEY" || "$fp" != "$AUDIT_SESSION_KEY" ]] || continue
-      comment=$(ssh-keygen -l -f /dev/stdin < <(printf '%s\n' "$line") 2>/dev/null || printf '%s' "$line")
       if [[ -n "$recorded" ]] && grep -Fxq "$fp" < <(printf '%s\n' "$recorded"); then continue; fi
+      comment='' key_type='未知'
+      if key_info=$(LC_ALL=C.UTF-8 ssh-keygen -l -f /dev/stdin < <(printf '%s\n' "$line") 2>/dev/null) &&
+         [[ "$key_info" =~ $key_info_pattern ]]; then
+        comment=${BASH_REMATCH[1]}
+        key_type=${BASH_REMATCH[2]}
+      fi
+      if [[ -z "$comment" || "$comment" == 'no comment' ]]; then comment='无注释'; fi
       ownership='没有归属记录'
       if [[ -n "$recorded" ]]; then ownership='不是你提供的'; fi
       if [[ -n "$AUDIT_SESSION_KEY" ]]; then
         if [[ -z "$recorded" ]]; then ownership+='，请选择保留哪些'; fi
-        audit_add A key "$file" "$fp；$ownership；$comment；共 $count 把；当前会话=未匹配"
+        audit_add A key "$file" "$fp；$ownership；$comment（$key_type）；共 $count 把；当前会话=未匹配"
       else
-        audit_add B keys "$file" "$fp；$ownership；$comment；共 $count 把；当前会话=无法确定，只报告"
+        audit_add B keys "$file" "$fp；$ownership；$comment（$key_type）；共 $count 把；当前会话=无法确定，只报告"
       fi
     done <"$file"
   done
@@ -4821,6 +4849,11 @@ collect_security_audit() {
   done
   for file in "$AUDIT_ROOT"/etc/sudoers.d/*; do
     [[ -s "$file" && "$file" != */README ]] || continue
+    if [[ -r "$file" ]] && awk '
+      /\\[[:space:]]*$/ || /^[[:space:]]*#include/ { exit 1 }
+      /^[[:space:]]*(#|$)/ { next }
+      !/^[[:space:]]*root[[:space:]]+ALL[[:space:]]*=[[:space:]]*(\(ALL(:ALL)?\)[[:space:]]*)?(NOPASSWD:[[:space:]]*)?ALL[[:space:]]*$/ { exit 1 }
+    ' "$file" 2>/dev/null; then continue; fi
     audit_add B sudo "$file" '额外的提权规则，请确认谁可以获得 root 权限'
   done
   while IFS= read -r listener; do
@@ -4830,7 +4863,7 @@ collect_security_audit() {
       exe=$(readlink -f "$AUDIT_ROOT/proc/$pid/exe" 2>/dev/null || true)
       package=$(audit_package_owner "$exe" || true)
       if [[ "$package" == smartdns ]] && audit_smartdns_tool_origin; then
-        [[ "$local_address" != 127.0.0.1:53 ]] || continue
+        [[ "$local_address" == 127.0.0.1:53 || "$local_address" == '[::1]:53' ]] && continue
       elif [[ -n "$package" ]] && audit_debian_package "$package"; then
         continue
       elif [[ "$package" == sing-box ]] && audit_singbox_sagernet_origin && audit_sagernet_repo_matches; then
@@ -5115,12 +5148,11 @@ hardening_purge_agent() {
 readonly HARDENING_RISK_NOTICE='关闭 cloud-init 和 Guest Agent 后，面板上的重置密码等功能可能失效。请确认你在面板上能看到 root 密码，或者自己知道 root 密码。'
 declare -a HARDENING_ACTIONS=()
 
-# Flow (R3): read-only audit -> three levels -> risk notice and confirmation -> per-item
-# confirmation (default N) -> backup first, then act -> report. Nothing is written (no
-# backup directory either) until the risk notice is confirmed, and an unused backup
-# directory is removed again when no item was executed.
+# Flow (R3): read-only audit -> three levels -> per-item confirmation -> report.
+# Show the risk notice before the first cloud-init or Guest Agent question.
+# Prepare the backup directory before any action and remove it if no action runs.
 run_security_hardening() {
-  local row level type target detail fp actionable=0
+  local row level type target detail fp ownership key_label key_count actionable=0 risk_shown=false
   HARDENING_ACTIONS=()
   collect_security_audit
   print_security_audit full
@@ -5131,8 +5163,6 @@ run_security_hardening() {
     log '没有 A 级建议项：未做任何修改，也没有创建备份。'
     return 0
   fi
-  printf '\n%s\n' "$HARDENING_RISK_NOTICE"
-  ask_yes_no '已了解上述风险，并确认知道 root 密码，继续逐项确认？' false || { log '已取消，未做任何修改。'; return 0; }
   install -d -m 0700 "$BACKUP_ROOT"
   BACKUP_DIR=$(mktemp -d "$BACKUP_ROOT/hardening-XXXXXXXX")
   TMP_DIR=$(mktemp -d /root/vps-hardening-XXXXXXXX)
@@ -5140,13 +5170,24 @@ run_security_hardening() {
   for row in "${AUDIT_FINDINGS[@]}"; do
     IFS=$'\t' read -r level type target detail <<<"$row"
     [[ "$level" == A ]] || continue
-    printf '\n%s：%s\n' "$target" "$detail"
+    if [[ "$type" != key ]]; then printf '\n%s：%s\n' "$target" "$detail"; fi
+    if [[ "$risk_shown" == false && ( "$type" == cloud || "$type" == qga ) ]]; then
+      printf '%s\n' "$HARDENING_RISK_NOTICE"
+      risk_shown=true
+    fi
     case "$type" in
       key)
         fp=${detail%%；*}
+        key_label=${detail#*；}
+        ownership=${key_label%%；*}
+        # The free-form comment can itself contain the field separator.
+        key_label=${key_label#*；}
+        key_label=${key_label%；*}
+        key_count=${key_label##*；}
+        key_label=${key_label%；*}
+        printf '\n%s：%s；%s\n' "$target" "$ownership" "$key_count"
         if [[ -z "$AUDIT_SESSION_KEY" || "$fp" == "$AUDIT_SESSION_KEY" ]]; then log '当前会话的钥匙或会话无法确定，禁止删除。'; continue; fi
-        if ask_yes_no "保留 $target 的 $fp？" true; then continue; fi
-        ask_yes_no "确认删除 $fp？" false || continue
+        ask_yes_no "删除这把公钥？$fp $key_label" false || continue
         HARDENING_KEY_DELETED=false
         hardening_delete_key "$target" "$fp"
         if [[ "$HARDENING_KEY_DELETED" == true ]]; then
@@ -5582,6 +5623,7 @@ GG_STATUS_EOF
 
 run_google_region_check() {
   log 'Google 地区检测（只读）…'
+  command -v curl >/dev/null 2>&1 || { warn '缺少 curl，无法检测；可运行 apt-get install -y curl 后重试'; return 0; }
   sh -c "$(google_region_source)" gg-status
 }
 
