@@ -4282,7 +4282,10 @@ configure_security_updates() {
     die '自动安全更新来源验证失败，请检查其他 APT 配置。'
   grep -Fxq 'Unattended-Upgrade::Automatic-Reboot "false";' <<<"$effective" || die '禁止自动重启的配置未生效。'
   grep -Fxq 'Unattended-Upgrade::Mail "";' <<<"$effective" || die '禁止邮件的配置未生效。'
-  systemctl enable apt-daily.timer apt-daily-upgrade.timer
+  systemctl reset-failed apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
+  systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
+  { systemctl is-active --quiet apt-daily.timer && systemctl is-active --quiet apt-daily-upgrade.timer; } ||
+    die '自动安全更新定时器启动失败，请检查 systemctl status apt-daily.timer apt-daily-upgrade.timer。'
   security_updates_enabled || die '自动安全更新开机自启验证失败。'
 }
 

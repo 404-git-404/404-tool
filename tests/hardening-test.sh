@@ -144,11 +144,21 @@ systemctl() {
           update_state[$unit]=disabled
         fi
       done ;;
+    reset-failed) : ;;
     enable) updates_enabled=true ;;
+    is-active) [[ "$2" == --quiet && "$updates_enabled" == true && "$3" != "${inactive_timer:-}" ]] ;;
     *) fail "unexpected systemctl $*" ;;
   esac
 }
+timer_start_calls=(
+  'reset-failed apt-daily.timer apt-daily-upgrade.timer'
+  'enable --now apt-daily.timer apt-daily-upgrade.timer'
+  'is-active --quiet apt-daily.timer'
+  'is-active --quiet apt-daily-upgrade.timer'
+)
 configure_security_updates >"$work/security-unmasked" 2>&1
+diff -u <(printf '%s\n' install "${timer_start_calls[@]}") \
+  <(grep -E '^(install|reset-failed|enable|is-active)' "$trace")
 if grep -Eq '^unmask|解除屏蔽' "$trace" "$work/security-unmasked"; then fail 'tried to unmask regular units'; fi
 config=$(apt-config dump)
 grep -Fq 'origin=Debian,codename=${distro_codename}-security,label=Debian-Security' <<<"$config"
@@ -173,8 +183,9 @@ cmp "$BACKUP_DIR/files$SECURITY_APT_CONF" "$work/legacy-policy"
   configure_security_updates >"$work/security-masked" 2>&1
   grep -Fx "[WARN] 商家镜像屏蔽了自动更新服务，按你的选择解除屏蔽：$masked_units" "$work/security-masked"
   grep -Fx "[INFO] 已解除屏蔽：$masked_units（如需恢复：systemctl mask $masked_units）" "$work/security-masked"
-  diff -u <(printf '%s\n' "unmask -- $masked_units" install 'enable apt-daily.timer apt-daily-upgrade.timer') \
-    <(grep -E '^(unmask|install|enable)' "$trace")
+  diff -u <(printf '%s\n' "unmask -- $masked_units" install "${timer_start_calls[@]}") \
+    <(grep -E '^(unmask|install|reset-failed|enable|is-active)' "$trace")
+  grep -E '^(reset-failed|enable|is-active)' "$trace"
 )
 (
   update_state=([apt-daily-upgrade.service]=masked)
@@ -219,8 +230,8 @@ if grep -Fxq install "$trace"; then fail 'installed with a remaining runtime mas
   update_state=([apt-daily-upgrade.timer]=masked-runtime)
   : >"$trace"
   configure_security_updates >"$work/security-runtime" 2>&1
-  diff -u <(printf '%s\n' 'unmask --runtime -- apt-daily-upgrade.timer' install 'enable apt-daily.timer apt-daily-upgrade.timer') \
-    <(grep -E '^(unmask|install|enable)' "$trace")
+  diff -u <(printf '%s\n' 'unmask --runtime -- apt-daily-upgrade.timer' install "${timer_start_calls[@]}") \
+    <(grep -E '^(unmask|install|reset-failed|enable|is-active)' "$trace")
 )
 : >"$trace"
 expect_bash_failure '步骤“配置自动安全更新”：解除自动更新服务的屏蔽失败，请检查 systemctl 输出。' '
@@ -230,6 +241,14 @@ expect_bash_failure '步骤“配置自动安全更新”：解除自动更新�
 '
 grep -Fxq 'unmask -- unattended-upgrades.service' "$trace"
 if grep -Fxq install "$trace"; then fail 'installed after unmask failure'; fi
+(
+  for inactive_timer in apt-daily.timer apt-daily-upgrade.timer; do
+    if run_in_bash 'configure_security_updates' >"$work/inactive-timer" 2>&1; then
+      fail "accepted inactive $inactive_timer"
+    fi
+    grep -Fx '[ERROR] 步骤“配置自动安全更新”：自动安全更新定时器启动失败，请检查 systemctl status apt-daily.timer apt-daily-upgrade.timer。' "$work/inactive-timer"
+  done
+)
 update_state=([apt-daily.timer]=masked [apt-daily-upgrade.timer]=masked-runtime)
 AUTO_SECURITY=false
 : >"$trace"
