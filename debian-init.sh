@@ -6352,9 +6352,12 @@ REINSTALL_KEYS_NEED_PASTE=false
 REINSTALL_KEYS_PASTE_REASON=''
 REINSTALL_KEY_PASTED_INDEX=-1
 # Set by reinstall_select_keys: the SHA256 fingerprint of the key this SSH session logged in with
-# (empty: unknown), and how many keys the user chose not to take to the new system.
+# (empty: unknown), and the counts of keys deselected or replaced.
 REINSTALL_SESSION_FP=''
 REINSTALL_KEYS_DESELECTED=0
+REINSTALL_KEYS_REPLACED=0
+REINSTALL_PASTED_LINE=''
+REINSTALL_PASTED_FP=''
 REINSTALL_KEYS_FILE_OVERRIDE=''
 REINSTALL_ROOT_PASS=''
 REINSTALL_ROOT_HASH=''
@@ -6802,19 +6805,12 @@ reinstall_drain_tty() {
   if [[ "$buf" != *$'\n' ]]; then printf '\n' >/dev/tty || true; fi
 }
 
-# No usable key on this machine: ask for one pasted line. Nothing is written anywhere here; an
-# empty answer exits 0 like the hostname confirmation.
-reinstall_collect_pasted_key() {
-  local line='' first fps fp
-  if ! tty_available; then
-    reinstall_fail "${REINSTALL_KEYS_PASTE_REASON}，且没有交互终端可粘贴公钥"
-  fi
-  printf '本机 root 没有可用的 SSH 公钥（%s）。\n' "$REINSTALL_KEYS_PASTE_REASON"
-  printf '重装后新系统只允许公钥登录，请粘贴一把公钥（一整行，例如 ssh-ed25519 AAAA... 备注）。\n'
-  printf '直接回车放弃，不会做任何改动。\n'
+# Read and validate a bare public key. Return 1 for an empty reply.
+reinstall_read_pasted_line() {
+  local prompt=$1 line='' first fps fp
   while true; do
     line=''
-    read_tty '粘贴 SSH 公钥（直接回车放弃）: ' line
+    read_tty "$prompt" line
     line=${line%$'\r'}
     line=${line#"${line%%[![:space:]]*}"}
     line=${line%"${line##*[![:space:]]}"}
@@ -6825,10 +6821,7 @@ reinstall_collect_pasted_key() {
       warn '检测到多行内容，请只粘贴一行公钥'
       continue
     fi
-    if [[ -z "$line" ]]; then
-      log '已放弃，未做任何修改'
-      exit 0
-    fi
+    [[ -n "$line" ]] || return 1
     if [[ "$line" == -----BEGIN* ]]; then
       warn '这是私钥，不是公钥！请粘贴 .pub 文件的内容；这把私钥已经显示在屏幕上，建议更换'
       continue
@@ -6853,13 +6846,36 @@ reinstall_collect_pasted_key() {
       warn '公钥无效，请重新粘贴（直接回车放弃）'
       continue
     fi
-    printf '%s\n' "$fp"
-    printf '请在你的电脑上运行 ssh-keygen -lf ~/.ssh/id_ed25519.pub（换成你的公钥文件），确认指纹一致\n'
+    REINSTALL_PASTED_LINE=$line REINSTALL_PASTED_FP=$fp
+    return 0
+  done
+}
+
+reinstall_print_pasted_fingerprint() {
+  printf '%s\n' "$REINSTALL_PASTED_FP"
+  printf '请在你的电脑上运行 ssh-keygen -lf ~/.ssh/id_ed25519.pub（换成你的公钥文件），确认指纹一致\n'
+}
+
+# No usable key on this machine: ask for one pasted line. Nothing is written anywhere here; an
+# empty answer cancels the reinstall.
+reinstall_collect_pasted_key() {
+  if ! tty_available; then
+    reinstall_fail "${REINSTALL_KEYS_PASTE_REASON}，且没有交互终端可粘贴公钥"
+  fi
+  printf '本机 root 没有可用的 SSH 公钥（%s）。\n' "$REINSTALL_KEYS_PASTE_REASON"
+  printf '重装后新系统只允许公钥登录，请粘贴一把公钥（一整行，例如 ssh-ed25519 AAAA... 备注）。\n'
+  printf '直接回车放弃，不会做任何改动。\n'
+  while true; do
+    if ! reinstall_read_pasted_line '粘贴 SSH 公钥（直接回车放弃）: '; then
+      log '已放弃，未做任何修改'
+      exit 0
+    fi
+    reinstall_print_pasted_fingerprint
     if ask_yes_no '是否使用这把公钥？' false; then
       # First line of the new authorized_keys: sshd uses the first matching line, so a restricted
       # copy of the same key further down can no longer win.
-      REINSTALL_KEYS=("$line" "${REINSTALL_KEYS[@]}")
-      REINSTALL_KEY_FPS=("$fp" "${REINSTALL_KEY_FPS[@]}")
+      REINSTALL_KEYS=("$REINSTALL_PASTED_LINE" "${REINSTALL_KEYS[@]}")
+      REINSTALL_KEY_FPS=("$REINSTALL_PASTED_FP" "${REINSTALL_KEY_FPS[@]}")
       REINSTALL_KEY_HAS_OPTS=(false "${REINSTALL_KEY_HAS_OPTS[@]}")
       REINSTALL_KEY_PASTED_INDEX=0
       return 0
@@ -7097,8 +7113,7 @@ reinstall_print_summary() {
   if [[ "$REINSTALL_HOST_VALID" == true && "$REINSTALL_NEW_HOST" == "$REINSTALL_HOST" ]]; then
     ui_box_line "主机名：$REINSTALL_NEW_HOST"
   elif [[ "$REINSTALL_HOST_VALID" == true ]]; then
-    # Only the case differs: the confirmation still asks for this machine's hostname as it is.
-    note="（新系统用小写；确认时请输入本机主机名 $REINSTALL_HOST）"
+    note='（新系统用小写）'
     if (( $(ui_display_width "主机名：$REINSTALL_NEW_HOST$note") <= UI_WIDTH - 4 )); then
       ui_box_line "主机名：$REINSTALL_NEW_HOST$note"
     else
@@ -7121,6 +7136,7 @@ reinstall_print_summary() {
   ui_box_line_color "${C_BOLD}${C_YELLOW}" '重装后 SSH 只允许公钥登录（密码登录已关闭）'
   count="SSH 端口 22；公钥 ${#REINSTALL_KEYS[@]} 把（丢弃 $REINSTALL_KEYS_DISCARDED 行）"
   if (( REINSTALL_KEYS_DESELECTED > 0 )); then count+="（按你的选择去掉 $REINSTALL_KEYS_DESELECTED 把）"; fi
+  if (( REINSTALL_KEYS_REPLACED > 0 )); then count+="（已替换为新公钥，原有 $REINSTALL_KEYS_REPLACED 把不带到新系统）"; fi
   ui_box_line "$count"
   for i in "${!REINSTALL_KEY_FPS[@]}"; do
     ui_box_line "  [$((i + 1))] ${REINSTALL_KEY_FPS[i]}$(reinstall_key_marks "$i")"
@@ -7136,7 +7152,7 @@ reinstall_key_marks() {
   local i=$1 marks=''
   if [[ "$(reinstall_key_type "${REINSTALL_KEYS[i]}")" == ssh-dss ]]; then marks+='（ssh-dss，新系统不支持）'; fi
   if [[ "${REINSTALL_KEY_HAS_OPTS[i]:-false}" == true ]]; then marks+='（带限制选项）'; fi
-  if (( i == REINSTALL_KEY_PASTED_INDEX )); then marks+='（当场粘贴）'; fi
+  if (( REINSTALL_KEYS_REPLACED > 0 || i == REINSTALL_KEY_PASTED_INDEX )); then marks+='（当场粘贴）'; fi
   if [[ "${2:-}" == session ]]; then marks+='（当前会话，不能去掉）'; fi
   printf '%s' "$marks"
 }
@@ -7147,19 +7163,53 @@ reinstall_fp_field() {
   printf '%s' "${fp%%[[:space:]]*}"
 }
 
-# Let the user leave keys out of the new system's authorized_keys. Only asked when there is more
-# than one key and the key this SSH session logged in with is known and matches at least one line
-# that can log in to the new system and carries no options at all (expiry-time=, from= and the like
-# are not judged one by one); every line with that fingerprint stays. Anything else keeps
-# every key. Only the arrays change: nothing on this machine is written.
+# Collect replacements before touching the arrays used to write the new authorized_keys.
+reinstall_replace_keys() {
+  local n=${#REINSTALL_KEYS[@]} answer='' sha
+  local -a keys=() fps=() opts=()
+  local -A seen=()
+  printf '将用新粘贴的公钥替换原有的全部 %s 把；新系统只带新粘贴的公钥，当前机器不改。\n' "$n"
+  printf '每次粘贴一把（一整行，例如 ssh-ed25519 AAAA... 备注），直接回车结束。\n'
+  while reinstall_read_pasted_line "粘贴第 $((${#keys[@]} + 1)) 把新公钥（直接回车结束）: "; do
+    sha=$(reinstall_fp_field "$REINSTALL_PASTED_FP")
+    if [[ -n "${seen[$sha]+x}" ]]; then
+      warn '这把已经粘贴过了'
+      continue
+    fi
+    seen[$sha]=1
+    keys+=("$REINSTALL_PASTED_LINE") fps+=("$REINSTALL_PASTED_FP") opts+=(false)
+    reinstall_print_pasted_fingerprint
+    while true; do
+      read_tty '继续粘贴下一把？[y/N]（回车 = 结束）: ' answer
+      answer=${answer#"${answer%%[![:space:]]*}"}
+      answer=${answer%"${answer##*[![:space:]]}"}
+      case "${answer,,}" in
+        y|yes) break ;;
+        ''|n|no) break 2 ;;
+      esac
+      printf '请输入 y 继续，或直接回车结束\n'
+    done
+  done
+  if (( ${#keys[@]} == 0 )); then
+    log '未粘贴任何公钥，已放弃替换'
+    return 1
+  fi
+  REINSTALL_KEYS=("${keys[@]}") REINSTALL_KEY_FPS=("${fps[@]}") REINSTALL_KEY_HAS_OPTS=("${opts[@]}")
+  REINSTALL_KEYS_REPLACED=$n REINSTALL_KEY_PASTED_INDEX=-1 REINSTALL_KEYS_DESELECTED=0
+  log "已替换为 ${#REINSTALL_KEYS[@]} 把新公钥，原有 $n 把不带到新系统"
+}
+
+# Keep, remove or replace the keys carried to the new system. Numbered removal is allowed only
+# when the session key matches a login-capable line with no options; all matching lines stay.
+# Only the arrays change: nothing on this machine is written.
 reinstall_select_keys() {
-  local n=${#REINSTALL_KEYS[@]} answer='' tok bad k i loginable=false
+  local n=${#REINSTALL_KEYS[@]} answer='' tok bad k i prompt loginable=false
   local -a protected=() toks=() keys=() fps=() opts=()
   local -A drop=()
-  REINSTALL_KEYS_DESELECTED=0
+  REINSTALL_KEYS_DESELECTED=0 REINSTALL_KEYS_REPLACED=0
+  if [[ "$REINSTALL_KEYS_NEED_PASTE" == true ]] || (( n == 0 )); then return 0; fi
   REINSTALL_SESSION_FP=$(audit_session_key 2>/dev/null) || REINSTALL_SESSION_FP=''
   if [[ ! "$REINSTALL_SESSION_FP" =~ ^SHA256:[A-Za-z0-9+/]+$ ]]; then REINSTALL_SESSION_FP=''; fi
-  (( n > 1 )) || return 0
   for (( i = 0; i < n; i++ )); do
     protected[i]=false
     if [[ -n "$REINSTALL_SESSION_FP" && "$(reinstall_fp_field "${REINSTALL_KEY_FPS[i]}")" == "$REINSTALL_SESSION_FP" ]]; then
@@ -7167,23 +7217,36 @@ reinstall_select_keys() {
       if reinstall_key_loginable "${REINSTALL_KEYS[i]}" && [[ "${REINSTALL_KEY_HAS_OPTS[i]:-false}" != true ]]; then loginable=true; fi
     fi
   done
-  if [[ "$loginable" != true ]]; then
-    log "无法确定当前会话使用的钥匙：为防止被锁在新系统外，全部 $n 把公钥都会带到新系统"
-    return 0
-  fi
   ui_use_target out
   printf '\n'
   ui_box_top '现有公钥'
   for (( i = 0; i < n; i++ )); do
-    if [[ "${protected[i]}" == true ]]; then k=session; else k=''; fi
+    if [[ "$loginable" == true && "${protected[i]}" == true ]]; then k=session; else k=''; fi
     ui_box_line "[$((i + 1))] ${REINSTALL_KEY_FPS[i]}$(reinstall_key_marks "$i" "$k")"
   done
   ui_box_bottom
+  if [[ "$loginable" == true ]]; then
+    prompt='回车 = 全部保留；输入编号 = 去掉这几把（空格分隔）；输入 r = 替换为新公钥: '
+  else
+    log '无法确定当前会话使用的钥匙：不能去掉公钥，只能全部保留或替换为新公钥'
+    prompt='回车 = 全部保留；输入 r = 替换为新公钥: '
+  fi
   while true; do
-    answer=''
-    read_tty '要去掉哪些公钥？输入编号（空格分隔），直接回车 = 全部保留: ' answer
+    read_tty "$prompt" answer
+    answer=${answer#"${answer%%[![:space:]]*}"}
+    answer=${answer%"${answer##*[![:space:]]}"}
+    case "$answer" in
+      '') return 0 ;;
+      r|R)
+        if reinstall_replace_keys; then return 0; fi
+        continue
+        ;;
+    esac
+    if [[ "$loginable" != true ]]; then
+      warn '无法确定当前会话使用的钥匙，不能去掉；回车 = 全部保留，输入 r = 替换为新公钥。'
+      continue
+    fi
     IFS=$' \t' read -r -a toks <<<"$answer" || true
-    (( ${#toks[@]} > 0 )) || return 0
     drop=() bad=false k=''
     for tok in "${toks[@]}"; do
       if [[ ! "$tok" =~ ^[0-9]{1,4}$ ]] || (( 10#$tok < 1 || 10#$tok > n )) || [[ -n "${drop[$((10#$tok - 1))]+x}" ]]; then
@@ -7215,62 +7278,37 @@ reinstall_select_keys() {
   log "已按你的选择去掉 $REINSTALL_KEYS_DESELECTED 把公钥，带到新系统 ${#REINSTALL_KEYS[@]} 把"
 }
 
-# Show the root password once more on its own and only go on once its last 4 characters are typed
-# back, so it has really been saved. Shown on the same output as the summary; written nowhere else.
+# Show the root password again and ask the user to confirm they saved it.
 reinstall_confirm_password() {
-  local answer='' tail=${REINSTALL_ROOT_PASS: -4}
   ui_use_target out
   printf '\n'
   ui_box_top '请现在保存 root 密码'
   ui_box_line "root 密码：$REINSTALL_ROOT_PASS" "root 密码：${C_BOLD}${C_YELLOW}${REINSTALL_ROOT_PASS}${C_RESET}"
   ui_box_line '仅用于 VNC 控制台登录；重装后商家面板显示的旧密码会失效'
-  ui_box_line '复制保存好后，输入密码的最后 4 位继续（区分大小写）'
+  ui_box_line '复制保存好后再继续'
   ui_box_line 'Ctrl+C 退出，不会开始重装'
   ui_box_bottom
-  while true; do
-    answer=''
-    read_tty '输入密码的最后 4 位: ' answer warn
-    answer=${answer#"${answer%%[![:space:]]*}"}
-    answer=${answer%"${answer##*[![:space:]]}"}
-    if [[ "$answer" == "$tail" ]]; then return 0; fi
-    warn '与密码最后 4 位不一致，请对照上面的密码重新输入。'
-  done
+  if ! ask_yes_no '已保存 root 密码，开始重装？' false; then
+    log '已取消，未做任何修改'
+    exit 0
+  fi
 }
 
-# The input echoed back in a warning: unprintable characters removed, cut to 64 characters. Only
-# here UTF-8 is used, so multibyte characters count whole and C1 controls are removed as well.
-reinstall_shown_input() {
-  local LC_ALL=C.UTF-8 s=$1
-  s=${s//[![:print:]]/}
-  printf '%s' "${s:0:64}"
-}
-
-# Nothing has been changed yet: a wrong hostname only asks again; Ctrl+C goes through the usual
-# signal handling.
+# Select the keys and show the summary, then confirm the disk wipe and that the password was saved.
+# Nothing has been changed yet; Ctrl+C goes through the usual signal handling.
 reinstall_confirm() {
-  local answer='' shown
   CURRENT_STEP='重装确认'
   reinstall_generate_password
   reinstall_select_keys
   reinstall_print_summary
-  while true; do
-    answer=''
-    read_tty "请输入本机主机名 $REINSTALL_HOST 以确认清空整机并重装：" answer warn
-    answer=${answer#"${answer%%[![:space:]]*}"}
-    answer=${answer%"${answer##*[![:space:]]}"}
-    if [[ -z "$answer" ]]; then
-      printf '请输入主机名 %s 以确认，或 Ctrl+C 退出\n' "$REINSTALL_HOST" >/dev/tty
-      continue
-    fi
-    if [[ "$answer" == "$REINSTALL_HOST" ]]; then break; fi
-    shown=$(reinstall_shown_input "$answer")
-    warn "输入的「${shown}」与主机名 $REINSTALL_HOST 不一致（区分大小写），请重新输入，或 Ctrl+C 退出"
-  done
-  log '主机名确认通过。'
+  if ! ask_yes_no "确认重装 $REINSTALL_HOST？整块磁盘将被清空" false; then
+    log '已取消，未做任何修改'
+    exit 0
+  fi
   reinstall_confirm_password
 }
 
-# Runs after the hostname confirmation and before anything is written under /boot, so a failure
+# Runs after both confirmations and before anything is written under /boot, so a failure
 # leaves no boot entry behind. dry-run installs gpgv as well: the download and signature check
 # are part of the dry run.
 reinstall_install_gpgv() {
