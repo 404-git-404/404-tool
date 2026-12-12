@@ -110,28 +110,40 @@ apt_get() {
   [[ "$*" == 'install -y unattended-upgrades' ]] || fail 'security APT command'
   grep -Fq '#clear Unattended-Upgrade::Allowed-Origins;' "$SECURITY_APT_CONF" || fail 'policy was not written before installation'
   echo install >>"$trace"
+  if [[ "${mask_after_install:-false}" == true ]]; then update_state[apt-daily.service]=masked; fi
 }
 declare -A update_state=()
 updates_enabled=false unmask_fails=false
+double_mask='' runtime_stuck=false
 # shellcheck disable=SC2317 # Called by the sourced security update functions.
 systemctl() {
-  local IFS=' ' unit
+  local IFS=' ' unit state runtime=false
   printf '%s\n' "$*" >>"$trace"
   case "$1" in
     is-enabled)
       if [[ "$2" == --quiet ]]; then
         [[ "$updates_enabled" == true ]]
       else
-        printf '%s\n' "${update_state[$2]:-disabled}"
-        [[ "${update_state[$2]:-disabled}" == enabled ]]
+        state=${update_state[$2]:-disabled}
+        printf 'state %s %s\n' "$2" "$state" >>"$trace"
+        printf '%s\n' "$state"
+        [[ "$state" == enabled || "$state" == static ]]
       fi ;;
     unmask)
       [[ "$unmask_fails" == false ]] || return 1
       shift
-      if [[ "$1" == --runtime ]]; then shift; fi
+      if [[ "$1" == --runtime ]]; then runtime=true; shift; fi
       [[ "$1" == -- ]] || fail 'unmask missing end-of-options marker'
       shift
-      for unit; do update_state[$unit]=disabled; done ;;
+      for unit; do
+        if [[ "$unit" == "$double_mask" && ( "$runtime" == false || "$runtime_stuck" == true ) ]]; then
+          update_state[$unit]='masked-runtime'
+        elif [[ "$unit" == apt-daily.service || "$unit" == apt-daily-upgrade.service ]]; then
+          update_state[$unit]=static
+        else
+          update_state[$unit]=disabled
+        fi
+      done ;;
     enable) updates_enabled=true ;;
     *) fail "unexpected systemctl $*" ;;
   esac
@@ -154,8 +166,9 @@ configure_security_updates
 cmp "$SECURITY_APT_CONF" "$work/expected-policy"
 cmp "$BACKUP_DIR/files$SECURITY_APT_CONF" "$work/legacy-policy"
 (
-  masked_units='unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer'
-  update_state=([unattended-upgrades.service]=masked [apt-daily.timer]=masked [apt-daily-upgrade.timer]=masked)
+  masked_units='unattended-upgrades.service apt-daily.service apt-daily-upgrade.service apt-daily.timer apt-daily-upgrade.timer'
+  update_state=([unattended-upgrades.service]=masked [apt-daily.service]=masked [apt-daily-upgrade.service]=masked
+                [apt-daily.timer]=masked [apt-daily-upgrade.timer]=masked)
   : >"$trace"
   configure_security_updates >"$work/security-masked" 2>&1
   grep -Fx "[WARN] 商家镜像屏蔽了自动更新服务，按你的选择解除屏蔽：$masked_units" "$work/security-masked"
@@ -163,6 +176,45 @@ cmp "$BACKUP_DIR/files$SECURITY_APT_CONF" "$work/legacy-policy"
   diff -u <(printf '%s\n' "unmask -- $masked_units" install 'enable apt-daily.timer apt-daily-upgrade.timer') \
     <(grep -E '^(unmask|install|enable)' "$trace")
 )
+(
+  update_state=([apt-daily-upgrade.service]=masked)
+  : >"$trace"
+  configure_security_updates >"$work/security-service" 2>&1
+  grep -Fxq 'unmask -- apt-daily-upgrade.service' "$trace"
+  [[ "${update_state[apt-daily-upgrade.service]}" == static ]]
+  security_updates_enabled || fail 'static update service rejected'
+  update_state[apt-daily.service]=masked
+  if security_updates_enabled; then fail 'masked apt-daily.service accepted'; fi
+  update_state[apt-daily.service]=static
+  update_state[apt-daily-upgrade.service]='masked-runtime'
+  if security_updates_enabled; then fail 'runtime-masked apt-daily-upgrade.service accepted'; fi
+)
+expect_bash_failure '自动安全更新开机自启验证失败。' '
+  mask_after_install=true
+  configure_security_updates
+'
+(
+  double_mask=apt-daily-upgrade.service
+  update_state=([$double_mask]=masked)
+  : >"$trace"
+  configure_security_updates >"$work/security-double" 2>&1
+  grep -E "^(state $double_mask |unmask |install$)" "$trace" >"$work/double-trace"
+  diff -u <(printf '%s\n' "state $double_mask masked" "unmask -- $double_mask" \
+    "state $double_mask masked-runtime" "unmask --runtime -- $double_mask" \
+    "state $double_mask static" install "state $double_mask static") "$work/double-trace"
+  cat "$work/double-trace"
+  [[ $(grep -Fxc "[INFO] 已解除屏蔽：$double_mask（如需恢复：systemctl mask $double_mask）" "$work/security-double") == 1 ]]
+)
+: >"$trace"
+expect_bash_failure '解除自动更新服务的屏蔽失败，请检查 systemctl 输出。' '
+  double_mask=apt-daily-upgrade.service
+  update_state=([$double_mask]=masked)
+  runtime_stuck=true
+  configure_security_updates
+'
+grep -Fxq 'unmask --runtime -- apt-daily-upgrade.service' "$trace"
+[[ $(grep -Fxc 'state apt-daily-upgrade.service masked-runtime' "$trace") == 2 ]]
+if grep -Fxq install "$trace"; then fail 'installed with a remaining runtime mask'; fi
 (
   update_state=([apt-daily-upgrade.timer]=masked-runtime)
   : >"$trace"
@@ -610,7 +662,7 @@ audit_debian_package official || fail 'seven-space Debian origin at priority 100
 root ALL=(ALL) NOPASSWD:ALL
 EOF
   printf 'root ALL=(ALL:ALL) ALL\n' >"$sudoers/root-only"
-  printf '  # root defaults are unchanged\n' >"$sudoers/comments-only"
+  printf '  # root defaults are unchanged\n# 1000 ALL=(ALL) NOPASSWD:ALL\n' >"$sudoers/comments-only"
   collect_security_audit
   [[ ${#AUDIT_FINDINGS[@]} == 0 ]] || fail 'reported a root-only sudoers file'
   printf 'debian ALL=(ALL) NOPASSWD:ALL\n' >>"$sudoers/cloud-init"
@@ -618,14 +670,17 @@ EOF
   printf '#include /etc/sudoers.extra\n' >"$sudoers/hash-include"
   printf '@include /etc/sudoers.extra\n' >"$sudoers/at-include"
   printf 'Defaults !requiretty\n' >"$sudoers/defaults"
+  printf '#1000 ALL=(ALL) NOPASSWD:ALL\n' >"$sudoers/uid"
   printf 'root ALL=(ALL) \\\nALL\n' >"$sudoers/continuation"
   collect_security_audit
-  [[ ${#AUDIT_FINDINGS[@]} == 6 ]] || fail 'unexpected number of sudoers findings'
-  for name in cloud-init hash-dir hash-include at-include defaults continuation; do
+  [[ ${#AUDIT_FINDINGS[@]} == 7 ]] || fail 'unexpected number of sudoers findings'
+  for name in cloud-init hash-dir hash-include at-include defaults continuation uid; do
     printf '%s\n' "${AUDIT_FINDINGS[@]}" | grep -Fq $'B\tsudo\t'"$sudoers/$name"$'\t' ||
       fail "missed sudoers finding for $name"
   done
-  rm -- "$sudoers"/{cloud-init,root-only,comments-only,hash-dir,hash-include,at-include,defaults,continuation}
+  cat "$sudoers/uid"
+  printf '%s\n' "${AUDIT_FINDINGS[@]}" | grep -F $'B\tsudo\t'"$sudoers/uid"$'\t'
+  rm -- "$sudoers"/{cloud-init,root-only,comments-only,hash-dir,hash-include,at-include,defaults,continuation,uid}
 )
 
 (
@@ -1080,6 +1135,17 @@ rm -- "$file"
   grep -Fx -e 'cloud-init：cloud fixture' -e "$HARDENING_RISK_NOTICE" -e '关闭 cloud-init？ [y/n] ' "$work/risk-flow"
   rmdir -- "$BACKUP_ROOT"
 )
+(
+  # shellcheck disable=SC2317 # Called by run_security_hardening.
+  collect_security_audit() { AUDIT_FINDINGS=(); audit_add A agent fixture-agent x; }
+  # shellcheck disable=SC2317 # Called by the real ask_yes_no.
+  read_tty() { printf '%s\n' "$1"; printf -v "$2" n; }
+  run_security_hardening >"$work/agent-only"
+  grep -Fxq '卸载商家 agent 软件包 fixture-agent？ [y/n] ' "$work/agent-only"
+  if grep -Fq "$HARDENING_RISK_NOTICE" "$work/agent-only"; then fail 'agent triggered risk notice'; fi
+  [[ -z "$BACKUP_DIR" ]] || fail 'unused agent backup directory kept'
+  rmdir -- "$BACKUP_ROOT"
+)
 # Real cloud-init detection (mocks from the audit fixture are still active, no other findings).
 audit_mode=negative
 rm -f "$CLOUD_DISABLED_FLAG"
@@ -1304,10 +1370,22 @@ if grep -Fq 'ufw 状态不是 active' <<<"$BOOT_REPORT"; then fail 'preserve mod
 (
   : >"$trace"
   mask_timers=true
+  BACKUP_DIR="$work/backup"
+  : >"$BACKUP_DIR/boot-before.tsv"
   check_boot_services
+  if grep -q '^apt-daily' "$BACKUP_DIR/boot-before.tsv"; then fail 'recorded opted-out masked timers'; fi
   if grep -Eq '^enable apt-daily(-upgrade)?\.timer$' "$trace"; then fail 'tried to enable opted-out masked timers'; fi
   grep -Fxq 'apt-daily.timer: masked / inactive 已被屏蔽（未选自动安全更新，保留现状）' <<<"$BOOT_REPORT"
   grep -Fxq 'apt-daily-upgrade.timer: masked-runtime / inactive 已被屏蔽（未选自动安全更新，保留现状）' <<<"$BOOT_REPORT"
+
+  AUTO_SECURITY=true
+  : >"$trace"
+  check_boot_services
+  for unit in apt-daily.timer apt-daily-upgrade.timer; do
+    grep -Fxq "enable $unit" "$trace"
+    grep -Fq '未获得持久自启状态' <<<"$(grep -F "$unit:" <<<"$BOOT_REPORT")"
+  done
+  if grep -Fq '已被屏蔽（未选自动安全更新' <<<"$BOOT_REPORT"; then fail 'selected timers treated as opted out'; fi
 )
 PRESERVE_SSH=false AUTO_SECURITY=true
 ufw() { echo 'Status: active'; }

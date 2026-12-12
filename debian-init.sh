@@ -4219,20 +4219,32 @@ APT::Periodic::Unattended-Upgrade "1";
 EOF
 }
 
+security_update_units_unmasked() {
+  local unit status
+  for unit; do
+    status=$(systemctl is-enabled "$unit" 2>/dev/null || true)
+    case "$status" in masked|masked-runtime) return 1 ;; esac
+  done
+  return 0
+}
+
 security_updates_enabled() {
   local config
   config=$(apt-config dump 2>/dev/null) || return 1
   grep -Fxq 'APT::Periodic::Unattended-Upgrade "1";' <<<"$config" &&
     grep -Fxq 'APT::Periodic::Enable "1";' <<<"$config" &&
-    systemctl is-enabled --quiet apt-daily.timer && systemctl is-enabled --quiet apt-daily-upgrade.timer
+    systemctl is-enabled --quiet apt-daily.timer && systemctl is-enabled --quiet apt-daily-upgrade.timer &&
+    security_update_units_unmasked apt-daily.service apt-daily-upgrade.service
 }
 
 configure_security_updates() {
   CURRENT_STEP='配置自动安全更新'
   [[ "$AUTO_SECURITY" == true ]] || { log '未选择自动安全更新，保留现状。'; return 0; }
   local unit status masked_units='' unmask_error='解除自动更新服务的屏蔽失败，请检查 systemctl 输出。'
+  local -a update_units=(unattended-upgrades.service apt-daily.service apt-daily-upgrade.service
+                         apt-daily.timer apt-daily-upgrade.timer)
   local -a masked=() masked_runtime=()
-  for unit in unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer; do
+  for unit in "${update_units[@]}"; do
     status=$(systemctl is-enabled "$unit" 2>/dev/null || true)
     case "$status" in
       masked) masked+=("$unit") ;;
@@ -4245,6 +4257,15 @@ configure_security_updates() {
     warn "商家镜像屏蔽了自动更新服务，按你的选择解除屏蔽：$masked_units"
     if (( ${#masked[@]} )); then systemctl unmask -- "${masked[@]}" || die "$unmask_error"; fi
     if (( ${#masked_runtime[@]} )); then systemctl unmask --runtime -- "${masked_runtime[@]}" || die "$unmask_error"; fi
+
+    # A persistent mask in /etc can hide a second mask in /run.
+    masked_runtime=()
+    for unit in "${update_units[@]}"; do
+      status=$(systemctl is-enabled "$unit" 2>/dev/null || true)
+      if [[ "$status" == masked-runtime ]]; then masked_runtime+=("$unit"); fi
+    done
+    if (( ${#masked_runtime[@]} )); then systemctl unmask --runtime -- "${masked_runtime[@]}" || die "$unmask_error"; fi
+    security_update_units_unmasked "${update_units[@]}" || die "$unmask_error"
     log "已解除屏蔽：$masked_units（如需恢复：systemctl mask $masked_units）"
   fi
   ensure_dir "${SECURITY_APT_CONF%/*}"
@@ -4850,7 +4871,7 @@ collect_security_audit() {
   for file in "$AUDIT_ROOT"/etc/sudoers.d/*; do
     [[ -s "$file" && "$file" != */README ]] || continue
     if [[ -r "$file" ]] && awk '
-      /\\[[:space:]]*$/ || /^[[:space:]]*#include/ { exit 1 }
+      /\\[[:space:]]*$/ || /^[[:space:]]*#(include|[0-9])/ { exit 1 }
       /^[[:space:]]*(#|$)/ { next }
       !/^[[:space:]]*root[[:space:]]+ALL[[:space:]]*=[[:space:]]*(\(ALL(:ALL)?\)[[:space:]]*)?(NOPASSWD:[[:space:]]*)?ALL[[:space:]]*$/ { exit 1 }
     ' "$file" 2>/dev/null; then continue; fi

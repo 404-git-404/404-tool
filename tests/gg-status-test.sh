@@ -133,6 +133,7 @@ ln -s /bin/sh "$test_root/no-curl/sh"
   # shellcheck disable=SC1091
   source "$repo_root/debian-init.sh"
   trap - EXIT ERR HUP INT TERM
+  # shellcheck disable=SC2317 # Called by run_google_region_check.
   google_region_source() { : >"$test_root/detection-called"; }
   PATH="$test_root/no-curl" run_google_region_check
 ) >"$test_root/no-curl.log" 2>&1
