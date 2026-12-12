@@ -463,7 +463,7 @@ usage() {
   bash debian-init.sh [选项]
 
 交互菜单：1 快速初始化、2 自定义初始化、3 SmartDNS、4 安装/升级 sing-box、5 Fail2ban、6 系统更新、7 清理、8 安全加固、9 重装为官方 Debian 13（会清空整机）、0 退出。
-选项 9 只能从菜单进入：仅 KVM + BIOS + amd64，保留当前 IPv4/IPv6 和 root 公钥，确认主机名后下载校验官方安装器并重启。
+选项 9 只能从菜单进入：仅 KVM + BIOS + amd64，保留当前 IPv4/IPv6 和 root 公钥，两次确认后下载校验官方安装器并重启。
 选项 4 安装或升级 sing-box，配置通过检查后才重启；完整初始化只安装 sing-box，不创建节点。
 
 默认流程：
@@ -6807,7 +6807,7 @@ reinstall_drain_tty() {
 
 # Read and validate a bare public key. Return 1 for an empty reply.
 reinstall_read_pasted_line() {
-  local prompt=$1 line='' first fps fp
+  local prompt=$1 enter_hint=$2 line='' first fps fp
   while true; do
     line=''
     read_tty "$prompt" line
@@ -6837,13 +6837,13 @@ reinstall_read_pasted_line() {
       if [[ -n "$fps" && -n "$(reinstall_key_options "$line")" ]]; then
         warn '请只粘贴 .pub 文件里的公钥，不要带 from=、command= 等选项'
       else
-        warn '公钥无效，请重新粘贴（直接回车放弃）'
+        warn "公钥无效，请重新粘贴（$enter_hint）"
       fi
       continue
     fi
     fp=$(printf '%s\n' "$line" | ssh-keygen -l -f - 2>/dev/null || true)
     if [[ -z "$fps" || "$fps" == *$'\n'* || -z "$fp" || "$fp" == *$'\n'* ]]; then
-      warn '公钥无效，请重新粘贴（直接回车放弃）'
+      warn "公钥无效，请重新粘贴（$enter_hint）"
       continue
     fi
     REINSTALL_PASTED_LINE=$line REINSTALL_PASTED_FP=$fp
@@ -6866,7 +6866,7 @@ reinstall_collect_pasted_key() {
   printf '重装后新系统只允许公钥登录，请粘贴一把公钥（一整行，例如 ssh-ed25519 AAAA... 备注）。\n'
   printf '直接回车放弃，不会做任何改动。\n'
   while true; do
-    if ! reinstall_read_pasted_line '粘贴 SSH 公钥（直接回车放弃）: '; then
+    if ! reinstall_read_pasted_line '粘贴 SSH 公钥（直接回车放弃）: ' '直接回车放弃'; then
       log '已放弃，未做任何修改'
       exit 0
     fi
@@ -7044,7 +7044,7 @@ reinstall_check_identity() {
 }
 
 # The new system gets the lowercased short hostname when it is a valid label, otherwise "debian".
-# Confirmation still asks for the current `hostname -s` as typed.
+# The disk-wipe question names the current `hostname -s` unchanged.
 reinstall_pick_new_hostname() {
   local lower=${REINSTALL_HOST,,}
   if [[ "$lower" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
@@ -7134,9 +7134,13 @@ reinstall_print_summary() {
   esac
   if [[ -n "$REINSTALL_V6_EXTRA" ]]; then ui_box_line "IPv6 附加地址：$REINSTALL_V6_EXTRA"; fi
   ui_box_line_color "${C_BOLD}${C_YELLOW}" '重装后 SSH 只允许公钥登录（密码登录已关闭）'
-  count="SSH 端口 22；公钥 ${#REINSTALL_KEYS[@]} 把（丢弃 $REINSTALL_KEYS_DISCARDED 行）"
-  if (( REINSTALL_KEYS_DESELECTED > 0 )); then count+="（按你的选择去掉 $REINSTALL_KEYS_DESELECTED 把）"; fi
-  if (( REINSTALL_KEYS_REPLACED > 0 )); then count+="（已替换为新公钥，原有 $REINSTALL_KEYS_REPLACED 把不带到新系统）"; fi
+  count="SSH 端口 22；公钥 ${#REINSTALL_KEYS[@]} 把"
+  if (( REINSTALL_KEYS_REPLACED > 0 )); then
+    count+="（已替换为新公钥，原有 $REINSTALL_KEYS_REPLACED 把不带到新系统）"
+  else
+    count+="（丢弃 $REINSTALL_KEYS_DISCARDED 行）"
+    if (( REINSTALL_KEYS_DESELECTED > 0 )); then count+="（按你的选择去掉 $REINSTALL_KEYS_DESELECTED 把）"; fi
+  fi
   ui_box_line "$count"
   for i in "${!REINSTALL_KEY_FPS[@]}"; do
     ui_box_line "  [$((i + 1))] ${REINSTALL_KEY_FPS[i]}$(reinstall_key_marks "$i")"
@@ -7165,12 +7169,12 @@ reinstall_fp_field() {
 
 # Collect replacements before touching the arrays used to write the new authorized_keys.
 reinstall_replace_keys() {
-  local n=${#REINSTALL_KEYS[@]} answer='' sha
+  local n=${#REINSTALL_KEYS[@]} answer='' sha enter_hint='直接回车放弃替换'
   local -a keys=() fps=() opts=()
   local -A seen=()
   printf '将用新粘贴的公钥替换原有的全部 %s 把；新系统只带新粘贴的公钥，当前机器不改。\n' "$n"
   printf '每次粘贴一把（一整行，例如 ssh-ed25519 AAAA... 备注），直接回车结束。\n'
-  while reinstall_read_pasted_line "粘贴第 $((${#keys[@]} + 1)) 把新公钥（直接回车结束）: "; do
+  while reinstall_read_pasted_line "粘贴第 $((${#keys[@]} + 1)) 把新公钥（直接回车结束）: " "$enter_hint"; do
     sha=$(reinstall_fp_field "$REINSTALL_PASTED_FP")
     if [[ -n "${seen[$sha]+x}" ]]; then
       warn '这把已经粘贴过了'
@@ -7178,6 +7182,7 @@ reinstall_replace_keys() {
     fi
     seen[$sha]=1
     keys+=("$REINSTALL_PASTED_LINE") fps+=("$REINSTALL_PASTED_FP") opts+=(false)
+    enter_hint='直接回车结束'
     reinstall_print_pasted_fingerprint
     while true; do
       read_tty '继续粘贴下一把？[y/N]（回车 = 结束）: ' answer
@@ -7257,7 +7262,7 @@ reinstall_select_keys() {
       if [[ -z "$k" && "${protected[10#$tok - 1]}" == true ]]; then k=$((10#$tok)); fi
     done
     if [[ "$bad" == true ]]; then
-      warn "请输入 1～$n 之间的编号，用空格分隔、不要重复；直接回车 = 全部保留。"
+      warn "请输入 1～$n 之间的编号，用空格分隔、不要重复；直接回车 = 全部保留；输入 r = 替换为新公钥。"
       continue
     fi
     if [[ -n "$k" ]]; then

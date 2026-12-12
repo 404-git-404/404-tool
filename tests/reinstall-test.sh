@@ -1820,6 +1820,7 @@ grep -Fxq 'confirmed both questions' "$work/last.out" || fail 'two yes answers d
   fail "confirmation prompts: $(cat "$work/paste.prompts")"
 grep -Fxq '请输入 y 确认，或 n 跳过/取消（Ctrl+C 退出）' "$work/tty" || fail 'confirmation re-ask hint'
 if grep -Eq '请输入本机主机名|最后 4 位' "$work/last.out" "$work/paste.prompts"; then fail 'old confirmation prompt'; fi
+if grep -Eq '确认主机名|主机名确认|请输入本机主机名|最后 4 位|asks for the current `hostname -s`' "$repo/debian-init.sh"; then fail 'old confirmation text left in debian-init.sh'; fi
 : >"$work/tty"
 
 password_box=(
@@ -1982,7 +1983,7 @@ for line in \
   awk -v s="$line" '/现有公钥/ {b=1} b && index($0, s) {f=1} END {exit !f}' "$work/last.out" || fail "key list line: $line"
 done
 [[ "$(grep -Fxc '[WARN] 第 1 把是当前会话使用的钥匙，不能去掉。' "$work/last.out")" == 2 ]] || fail 'session key removal not refused twice'
-[[ "$(grep -Fxc '[WARN] 请输入 1～3 之间的编号，用空格分隔、不要重复；直接回车 = 全部保留。' "$work/last.out")" == 6 ]] || fail 'invalid answers not refused'
+[[ "$(grep -Fxc '[WARN] 请输入 1～3 之间的编号，用空格分隔、不要重复；直接回车 = 全部保留；输入 r = 替换为新公钥。' "$work/last.out")" == 6 ]] || fail 'invalid answers not refused'
 [[ "$(grep -Fxc -- "$keys_prompt" "$work/paste.prompts")" == 9 ]] || fail 'key prompt count'
 grep -Fxq "keys=1 pasted=-1 deselected=2 opts=false session=$pub_sha" "$work/last.out" || fail 'state after leaving two keys out'
 grep -Fxq '[INFO] 已按你的选择去掉 2 把公钥，带到新系统 1 把' "$work/last.out" || fail 'deselect log'
@@ -2016,7 +2017,7 @@ awk -v s="[1] ${paste_fp}（当场粘贴）" '/重装摘要/ {b=1} b && index($0
 [[ "$(cat "$work/select.written")" == "$paste_pub"$'\n'"$pub" ]] || fail 'pasted first case: written authorized_keys'
 # Full-width comma and full-width space are not separators: asked again.
 expect_ok 'keys: full-width separators asked again' t_select "$pub_sha" -1 "$pub" "$second_pub" "$paste_pub" -- '2，3' '2　3' '2 3'
-[[ "$(grep -Fxc '[WARN] 请输入 1～3 之间的编号，用空格分隔、不要重复；直接回车 = 全部保留。' "$work/last.out")" == 2 ]] || fail 'full-width separators not refused'
+[[ "$(grep -Fxc '[WARN] 请输入 1～3 之间的编号，用空格分隔、不要重复；直接回车 = 全部保留；输入 r = 替换为新公钥。' "$work/last.out")" == 2 ]] || fail 'full-width separators not refused'
 grep -Fxq "keys=1 pasted=-1 deselected=2 opts=false session=$pub_sha" "$work/last.out" || fail 'state after full-width separators'
 
 # Every line with the session key's fingerprint stays, restricted copies included.
@@ -2087,7 +2088,7 @@ grep -Fxq '请输入 y 继续，或直接回车结束' "$work/last.out" || fail 
 grep -Fxq 'keys=2 pasted=-1 deselected=0 opts=false false session=' "$work/last.out" || fail 'replacement key state'
 grep -Fxq 'replaced=3' "$work/last.out" || fail 'replacement count'
 grep -Fxq '[INFO] 已替换为 2 把新公钥，原有 3 把不带到新系统' "$work/last.out" || fail 'replacement result'
-grep -Fq 'SSH 端口 22；公钥 2 把（丢弃 0 行）（已替换为新公钥，原有 3 把不带到新系统）' "$work/last.out" || fail 'replacement summary'
+grep -Fq 'SSH 端口 22；公钥 2 把（已替换为新公钥，原有 3 把不带到新系统）' "$work/last.out" || fail 'replacement summary'
 grep -Fq "[1] $paste_fp（当场粘贴）" "$work/last.out" || fail 'first replacement marker'
 grep -Fq "[2] $second_fp（当场粘贴）" "$work/last.out" || fail 'second replacement marker'
 [[ "$(grep -Fc '请在你的电脑上运行 ssh-keygen -lf ~/.ssh/id_ed25519.pub（换成你的公钥文件），确认指纹一致' "$work/last.out")" == 2 ]] ||
@@ -2115,11 +2116,15 @@ for warning in \
   '检测到多行内容，请只粘贴一行公钥' \
   'ssh-dss（DSA）公钥在 Debian 13 上已不能使用，请换一把 ed25519 或 RSA 公钥' \
   '请只粘贴 .pub 文件里的公钥，不要带 from=、command= 等选项' \
-  '公钥无效，请重新粘贴（直接回车放弃）'; do
+  '公钥无效，请重新粘贴（直接回车放弃替换）'; do
   grep -Fxq "[WARN] $warning" "$work/last.out" || fail "replacement warning: $warning"
 done
 [[ "$(prompt_count "$new_first")" == 6 && "$(prompt_count "$more_keys")" == 1 ]] || fail 'invalid replacement advanced the prompt'
 [[ "$(cat "$work/select.written")" == "$paste_pub" ]] || fail 'invalid replacement reached authorized_keys'
+
+expect_ok 'keys: Enter after an invalid second paste keeps the first replacement' t_select '' -1 "$pub" -- r "$paste_pub" y 'not a key' ''
+grep -Fxq '[WARN] 公钥无效，请重新粘贴（直接回车结束）' "$work/last.out" || fail 'invalid second replacement hint'
+[[ "$(cat "$work/select.written")" == "$paste_pub" ]] || fail 'Enter after invalid second paste lost the first replacement'
 
 # Exercise the real terminal through the key list and both confirmation questions. All keys
 # and the password shown here are test fixtures.
