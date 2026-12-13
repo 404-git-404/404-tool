@@ -127,6 +127,30 @@ default_search='Google Search: OK'
 default_login='Google Sign-in: REACHABLE'
 default_gemini='Gemini: AVAILABLE [USA]'
 
+mkdir "$test_root/no-curl"
+ln -s /bin/sh "$test_root/no-curl/sh"
+(
+  # shellcheck disable=SC1091
+  source "$repo_root/debian-init.sh"
+  trap - EXIT ERR HUP INT TERM
+  # shellcheck disable=SC2317 # Called by run_google_region_check.
+  google_region_source() { : >"$test_root/detection-called"; }
+  PATH="$test_root/no-curl" run_google_region_check
+) >"$test_root/no-curl.log" 2>&1
+grep -Fx '[WARN] 缺少 curl，无法检测；可运行 apt-get install -y curl 后重试' "$test_root/no-curl.log"
+[[ ! -e "$test_root/detection-called" ]] || { echo 'FAIL: ran embedded detection without curl' >&2; exit 1; }
+
+(
+  # shellcheck disable=SC1091
+  source "$repo_root/debian-init.sh"
+  trap - EXIT ERR HUP INT TERM
+  export GG_CURL_LOG="$curl_log" GG_YOUTUBE_CASE=not_cn GG_SEARCH_CASE=normal GG_LOGIN_CASE=normal GG_GEMINI_CASE=region
+  PATH="$mock_path" run_google_region_check
+) >"$test_root/with-curl.log" 2>&1
+diff -u <(printf '%s\n' '[INFO] Google 地区检测（只读）…' "$default_youtube" "$default_search" "$default_login" "$default_gemini") \
+  "$test_root/with-curl.log"
+[[ $(paste -sd, "$curl_log") == youtube,search,login,gemini ]]
+
 run_fixture() {
   local name service fixture expected_line output expected
   local youtube_case search_case login_case gemini_case

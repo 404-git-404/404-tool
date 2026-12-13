@@ -53,6 +53,8 @@ quick_fixture() {
   configure_tcp_tuning() { :; }
   install_sing_box() { :; }
   configure_security_updates() { :; }
+  # shellcheck disable=SC2317 # Called by the sourced initializer.
+  start_security_update_timers() { :; }
   check_boot_services() { :; }
   record_trusted_keys() { :; }
   backup_dns_state() { :; }

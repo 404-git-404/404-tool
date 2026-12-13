@@ -110,9 +110,56 @@ apt_get() {
   [[ "$*" == 'install -y unattended-upgrades' ]] || fail 'security APT command'
   grep -Fq '#clear Unattended-Upgrade::Allowed-Origins;' "$SECURITY_APT_CONF" || fail 'policy was not written before installation'
   echo install >>"$trace"
+  if [[ "${mask_after_install:-false}" == true ]]; then update_state[apt-daily.service]=masked; fi
 }
-systemctl() { local IFS=' '; printf '%s\n' "$*" >>"$trace"; }
-configure_security_updates
+declare -A update_state=()
+updates_enabled=false unmask_fails=false
+double_mask='' runtime_stuck=false
+# shellcheck disable=SC2317 # Called by the sourced security update functions.
+systemctl() {
+  local IFS=' ' unit state runtime=false
+  printf '%s\n' "$*" >>"$trace"
+  case "$1" in
+    is-enabled)
+      if [[ "$2" == --quiet ]]; then
+        [[ "$updates_enabled" == true ]]
+      else
+        state=${update_state[$2]:-disabled}
+        printf 'state %s %s\n' "$2" "$state" >>"$trace"
+        printf '%s\n' "$state"
+        [[ "$state" == enabled || "$state" == static ]]
+      fi ;;
+    unmask)
+      [[ "$unmask_fails" == false ]] || return 1
+      shift
+      if [[ "$1" == --runtime ]]; then runtime=true; shift; fi
+      [[ "$1" == -- ]] || fail 'unmask missing end-of-options marker'
+      shift
+      for unit; do
+        if [[ "$unit" == "$double_mask" && ( "$runtime" == false || "$runtime_stuck" == true ) ]]; then
+          update_state[$unit]='masked-runtime'
+        elif [[ "$unit" == apt-daily.service || "$unit" == apt-daily-upgrade.service ]]; then
+          update_state[$unit]=static
+        else
+          update_state[$unit]=disabled
+        fi
+      done ;;
+    reset-failed) : ;;
+    enable) updates_enabled=true ;;
+    start) [[ "${timer_failure:-}" != start ]] ;;
+    is-active) [[ "$2" == --quiet && "$3" != "${timer_failure:-}" ]] ;;
+    *) fail "unexpected systemctl $*" ;;
+  esac
+}
+timer_config_calls=(
+  'enable apt-daily.timer apt-daily-upgrade.timer'
+  'is-enabled --quiet apt-daily.timer'
+  'is-enabled --quiet apt-daily-upgrade.timer'
+)
+configure_security_updates >"$work/security-unmasked" 2>&1
+diff -u <(printf '%s\n' install "${timer_config_calls[@]}") \
+  <(grep -E '^(install|reset-failed|enable|start|is-active|is-enabled --quiet)' "$trace")
+if grep -Eq '^unmask|解除屏蔽' "$trace" "$work/security-unmasked"; then fail 'tried to unmask regular units'; fi
 config=$(apt-config dump)
 grep -Fq 'origin=Debian,codename=${distro_codename}-security,label=Debian-Security' <<<"$config"
 if grep -Eq 'ThirdParty|origin=Other' <<<"$config"; then fail 'unsafe origins survived'; fi
@@ -128,15 +175,105 @@ cp "$SECURITY_APT_CONF" "$work/legacy-policy"
 configure_security_updates
 cmp "$SECURITY_APT_CONF" "$work/expected-policy"
 cmp "$BACKUP_DIR/files$SECURITY_APT_CONF" "$work/legacy-policy"
+
+(
+  masked_units='unattended-upgrades.service apt-daily.service apt-daily-upgrade.service apt-daily.timer apt-daily-upgrade.timer'
+  update_state=([unattended-upgrades.service]=masked [apt-daily.service]=masked [apt-daily-upgrade.service]=masked
+                [apt-daily.timer]=masked [apt-daily-upgrade.timer]=masked)
+  : >"$trace"
+  configure_security_updates >"$work/security-masked" 2>&1
+  grep -Fx "[WARN] 商家镜像屏蔽了自动更新服务，按你的选择解除屏蔽：$masked_units" "$work/security-masked"
+  grep -Fx "[INFO] 已解除屏蔽：$masked_units（如需恢复：systemctl mask $masked_units）" "$work/security-masked"
+  diff -u <(printf '%s\n' "unmask -- $masked_units" install "${timer_config_calls[@]}") \
+    <(grep -E '^(unmask|install|reset-failed|enable|start|is-active|is-enabled --quiet)' "$trace")
+)
+(
+  update_state=([apt-daily-upgrade.service]=masked)
+  : >"$trace"
+  configure_security_updates >"$work/security-service" 2>&1
+  grep -Fxq 'unmask -- apt-daily-upgrade.service' "$trace"
+  [[ "${update_state[apt-daily-upgrade.service]}" == static ]]
+  security_updates_enabled || fail 'static update service rejected'
+  update_state[apt-daily.service]=masked
+  if security_updates_enabled; then fail 'masked apt-daily.service accepted'; fi
+  update_state[apt-daily.service]=static
+  update_state[apt-daily-upgrade.service]='masked-runtime'
+  if security_updates_enabled; then fail 'runtime-masked apt-daily-upgrade.service accepted'; fi
+)
+expect_bash_failure '自动安全更新开机自启验证失败。' '
+  mask_after_install=true
+  configure_security_updates
+'
+(
+  double_mask=apt-daily-upgrade.service
+  update_state=([$double_mask]=masked)
+  : >"$trace"
+  configure_security_updates >"$work/security-double" 2>&1
+  grep -E "^(state $double_mask |unmask |install$)" "$trace" >"$work/double-trace"
+  diff -u <(printf '%s\n' "state $double_mask masked" "unmask -- $double_mask" \
+    "state $double_mask masked-runtime" "unmask --runtime -- $double_mask" \
+    "state $double_mask static" install "state $double_mask static") "$work/double-trace"
+  cat "$work/double-trace"
+  [[ $(grep -Fxc "[INFO] 已解除屏蔽：$double_mask（如需恢复：systemctl mask $double_mask）" "$work/security-double") == 1 ]]
+)
+: >"$trace"
+expect_bash_failure '解除自动更新服务的屏蔽失败，请检查 systemctl 输出。' '
+  double_mask=apt-daily-upgrade.service
+  update_state=([$double_mask]=masked)
+  runtime_stuck=true
+  configure_security_updates
+'
+grep -Fxq 'unmask --runtime -- apt-daily-upgrade.service' "$trace"
+[[ $(grep -Fxc 'state apt-daily-upgrade.service masked-runtime' "$trace") == 2 ]]
+if grep -Fxq install "$trace"; then fail 'installed with a remaining runtime mask'; fi
+(
+  update_state=([apt-daily-upgrade.timer]=masked-runtime)
+  : >"$trace"
+  configure_security_updates >"$work/security-runtime" 2>&1
+  diff -u <(printf '%s\n' 'unmask --runtime -- apt-daily-upgrade.timer' install "${timer_config_calls[@]}") \
+    <(grep -E '^(unmask|install|reset-failed|enable|start|is-active|is-enabled --quiet)' "$trace")
+)
+: >"$trace"
+expect_bash_failure '步骤“配置自动安全更新”：解除自动更新服务的屏蔽失败，请检查 systemctl 输出。' '
+  update_state=([unattended-upgrades.service]=masked)
+  unmask_fails=true
+  configure_security_updates
+'
+grep -Fxq 'unmask -- unattended-upgrades.service' "$trace"
+if grep -Fxq install "$trace"; then fail 'installed after unmask failure'; fi
+(
+  : >"$trace"
+  start_security_update_timers >"$work/timers-started" 2>&1
+  [[ "$CURRENT_STEP" == '启动自动安全更新定时器' ]]
+  diff -u <(printf '%s\n' 'reset-failed apt-daily.timer apt-daily-upgrade.timer' \
+    'start apt-daily.timer apt-daily-upgrade.timer' 'is-active --quiet apt-daily.timer' \
+    'is-active --quiet apt-daily-upgrade.timer') "$trace"
+  cat "$trace"
+  grep -Fx '[INFO] 已启动自动安全更新定时器（apt-daily.timer、apt-daily-upgrade.timer）。' "$work/timers-started"
+
+  for timer_failure in start apt-daily.timer apt-daily-upgrade.timer; do
+    : >"$trace"
+    start_security_update_timers >"$work/timers-failed" 2>&1
+    grep -Fxq 'start apt-daily.timer apt-daily-upgrade.timer' "$trace"
+    printf 'Failure fixture: %s\n' "$timer_failure"
+    grep -Fx '[WARN] 自动安全更新定时器未能立即启动，重启后会自动启动；也可手动运行 systemctl start apt-daily.timer apt-daily-upgrade.timer' "$work/timers-failed"
+  done
+)
+update_state=([apt-daily.timer]=masked [apt-daily-upgrade.timer]=masked-runtime)
 AUTO_SECURITY=false
 : >"$trace"
 configure_security_updates
+start_security_update_timers
 [[ ! -s "$trace" ]] || fail 'opt out changed configuration'
 AUTO_SECURITY=true
 unset APT_CONFIG
+unset update_state
 
 # Real keys exist only in a temporary fixture; no credentials are committed.
-for name in current other last; do ssh-keygen -q -t ed25519 -N '' -C "$name" -f "$work/$name"; done
+other_comment='fixture  operator；rotation'
+ssh-keygen -q -t ed25519 -N '' -C '' -f "$work/current"
+ssh-keygen -q -t ed25519 -N '' -C "$other_comment" -f "$work/other"
+ssh-keygen -q -t ed25519 -N '' -C last -f "$work/last"
 current=$(cat "$work/current.pub") other=$(cat "$work/other.pub") last=$(cat "$work/last.pub")
 current_fp=$(ssh_public_key_fingerprints <<<"$current")
 other_fp=$(ssh_public_key_fingerprints <<<"$other")
@@ -376,7 +513,7 @@ dpkg-query() {
         *'-S -- /lib/systemd/system/aliased.service'*) return 1 ;;
         *'/system/sing-box.service') echo 'sing-box: /usr/lib/systemd/system/sing-box.service' ;;
         *getty@.service*) echo 'systemd: /usr/lib/systemd/system/getty@.service' ;;
-        *'/usr/sbin/smartdns') echo 'smartdns: /usr/sbin/smartdns' ;;
+        *'/usr/local/lib/smartdns/smartdns') echo 'smartdns: /usr/local/lib/smartdns/smartdns' ;;
         *'/usr/bin/sing-box') echo 'sing-box: /usr/bin/sing-box' ;;
         *'/usr/lib/libmulti-fixture') echo 'libmulti: /usr/lib/libmulti-fixture' ;;
         *) if [[ "$audit_mode" == negative || "$*" == *'/usr/bin/official'* ]]; then echo 'official: /usr/bin/official'; else return 1; fi ;;
@@ -547,6 +684,36 @@ collect_security_audit
 audit_debian_package official || fail 'seven-space Debian origin at priority 1001 was rejected'
 
 (
+  sudoers="$root/etc/sudoers.d"
+  cat >"$sudoers/cloud-init" <<'EOF'
+# Created by cloud-init v. 25.1.4 on fixture
+
+# User rules for root
+root ALL=(ALL) NOPASSWD:ALL
+EOF
+  printf 'root ALL=(ALL:ALL) ALL\n' >"$sudoers/root-only"
+  printf '  # root defaults are unchanged\n# 1000 ALL=(ALL) NOPASSWD:ALL\n' >"$sudoers/comments-only"
+  collect_security_audit
+  [[ ${#AUDIT_FINDINGS[@]} == 0 ]] || fail 'reported a root-only sudoers file'
+  printf 'debian ALL=(ALL) NOPASSWD:ALL\n' >>"$sudoers/cloud-init"
+  printf '  #includedir /etc/sudoers.d.extra\n' >"$sudoers/hash-dir"
+  printf '#include /etc/sudoers.extra\n' >"$sudoers/hash-include"
+  printf '@include /etc/sudoers.extra\n' >"$sudoers/at-include"
+  printf 'Defaults !requiretty\n' >"$sudoers/defaults"
+  printf '#1000 ALL=(ALL) NOPASSWD:ALL\n' >"$sudoers/uid"
+  printf 'root ALL=(ALL) \\\nALL\n' >"$sudoers/continuation"
+  collect_security_audit
+  [[ ${#AUDIT_FINDINGS[@]} == 7 ]] || fail 'unexpected number of sudoers findings'
+  for name in cloud-init hash-dir hash-include at-include defaults continuation uid; do
+    printf '%s\n' "${AUDIT_FINDINGS[@]}" | grep -Fq $'B\tsudo\t'"$sudoers/$name"$'\t' ||
+      fail "missed sudoers finding for $name"
+  done
+  cat "$sudoers/uid"
+  printf '%s\n' "${AUDIT_FINDINGS[@]}" | grep -F $'B\tsudo\t'"$sudoers/uid"$'\t'
+  rm -- "$sudoers"/{cloud-init,root-only,comments-only,hash-dir,hash-include,at-include,defaults,continuation,uid}
+)
+
+(
   rm "$TRUSTED_KEYS_STATE"
   printf '%s\n' "$current" >"$file"
   # shellcheck disable=SC2317 # Called indirectly by run_security_hardening.
@@ -563,15 +730,20 @@ audit_debian_package official || fail 'seven-space Debian origin at priority 100
   collect_security_audit
   [[ ${#AUDIT_FINDINGS[@]} == 1 && "${AUDIT_FINDINGS[0]}" == A$'\tkey\t'"$file"$'\t'"$other_fp；"* ]] ||
     fail 'expected just the other key in A'
-  [[ "${AUDIT_FINDINGS[0]}" == *'没有归属记录，请选择保留哪些；'*'；共 2 把；当前会话=未匹配' ]]
+  detail="$other_fp；没有归属记录，请选择保留哪些；$other_comment（ED25519）；共 2 把；当前会话=未匹配"
+  [[ "${AUDIT_FINDINGS[0]}" == A$'\tkey\t'"$file"$'\t'"$detail" ]] || fail 'incorrect A key details'
+  UI_WIDTH=256 print_security_audit full >"$work/key-audit"
+  grep -F "$detail" "$work/key-audit"
+  [[ $(grep -oF "$other_fp" "$work/key-audit" | wc -l) == 1 ]] || fail 'repeated fingerprint in report'
   session_key=''
   collect_security_audit
   [[ ${#AUDIT_FINDINGS[@]} == 3 ]]
   for fingerprint in "$current_fp" "$other_fp"; do
-    key_finding=$(printf '%s\n' "${AUDIT_FINDINGS[@]}" | grep -F $'B\tkeys\t'"$file"$'\t'"$fingerprint；没有归属记录；")
-    [[ "$key_finding" == *'；共 2 把；当前会话=无法确定，只报告' && "$key_finding" != *'请选择保留哪些'* &&
-       "$key_finding" != *'当前会话=未匹配'* ]] ||
-      fail 'unknown session did not put an unrecorded key in B'
+    comment=$other_comment
+    if [[ "$fingerprint" == "$current_fp" ]]; then comment='无注释'; fi
+    detail="$fingerprint；没有归属记录；$comment（ED25519）；共 2 把；当前会话=无法确定，只报告"
+    printf '%s\n' "${AUDIT_FINDINGS[@]}" | grep -Fxq $'B\tkeys\t'"$file"$'\t'"$detail" ||
+      fail 'incorrect B key details'
   done
   has_finding $'^B\tkeys\tsession\t' || fail 'unknown session notice missing'
   rm "$file"
@@ -861,12 +1033,17 @@ snapshot() { find "$root" -printf '%P %y %m %U %G %s %T@ %l\n'; find "$root" -ty
     fi
     fixture_dpkg "$@"
   }
+  # shellcheck disable=SC2317 # Called by the sourced audit.
   readlink() {
-    if [[ "$2" == "$root/proc/323/exe" ]]; then echo /usr/sbin/smartdns; else command readlink "$@"; fi
+    if [[ "$2" == "$root/proc/323/exe" ]]; then echo /usr/local/lib/smartdns/smartdns; else command readlink "$@"; fi
   }
+  # shellcheck disable=SC2317 # Called by the sourced audit.
   ss() {
-    printf 'udp UNCONN 0 0 %s 0.0.0.0:* users:(("smartdns",pid=323,fd=3))\n' "$smartdns_address"
-    printf 'tcp LISTEN 0 128 %s 0.0.0.0:* users:(("smartdns",pid=323,fd=4))\n' "$smartdns_address"
+    local IFS=' ' peer='0.0.0.0:*'
+    [[ "$*" == '-H -lntup' ]] || fail "unexpected ss arguments: $*"
+    if [[ "$smartdns_address" == '['* ]]; then peer='[::]:*'; fi
+    printf 'udp   UNCONN 0      0      %-17s %-12s users:(("smartdns",pid=323,fd=3))\n' "$smartdns_address" "$peer"
+    printf 'tcp   LISTEN 0      128    %-17s %-12s users:(("smartdns",pid=323,fd=4))\n' "$smartdns_address" "$peer"
   }
   pin="$root$SMARTDNS_APT_PIN"
   mkdir -p "${pin%/*}"
@@ -875,13 +1052,18 @@ snapshot() { find "$root" -printf '%P %y %m %U %G %s %T@ %l\n'; find "$root" -ty
   smartdns_address=127.0.0.1:53
   smartdns_verification=$'??5?????? c /etc/smartdns/smartdns.conf\n??5?????? c /etc/default/smartdns'
   collect_security_audit
-  [[ ${#AUDIT_FINDINGS[@]} == 0 ]] || fail 'managed loopback SmartDNS was reported'
+  [[ ${#AUDIT_FINDINGS[@]} == 0 ]] || fail 'managed IPv4 loopback SmartDNS was reported'
+  smartdns_address='[::1]:53'
+  collect_security_audit
+  [[ ${#AUDIT_FINDINGS[@]} == 0 ]] || fail 'managed IPv6 loopback SmartDNS was reported'
 
   for smartdns_address in 0.0.0.0:53 '[::]:53' 127.0.0.1:5353; do
     collect_security_audit
     [[ ${#AUDIT_FINDINGS[@]} == 2 ]] || fail "unexpected findings for SmartDNS on $smartdns_address"
-    has_finding $'^B\tport\t323\tudp UNCONN' || fail "missing UDP finding for SmartDNS on $smartdns_address"
-    has_finding $'^B\tport\t323\ttcp LISTEN' || fail "missing TCP finding for SmartDNS on $smartdns_address"
+    has_finding $'^B\tport\t323\tudp[[:space:]]+UNCONN' || fail "missing UDP finding for SmartDNS on $smartdns_address"
+    has_finding $'^B\tport\t323\ttcp[[:space:]]+LISTEN' || fail "missing TCP finding for SmartDNS on $smartdns_address"
+    printf '%s\n' "${AUDIT_FINDINGS[@]}" | grep -Fq '程序=/usr/local/lib/smartdns/smartdns；来源=smartdns' ||
+      fail 'SmartDNS executable or package was not reported'
   done
   smartdns_address=127.0.0.1:53
 
@@ -892,7 +1074,7 @@ snapshot() { find "$root" -printf '%P %y %m %U %G %s %T@ %l\n'; find "$root" -ty
         status) smartdns_status='config-files' ;;
         missing-pin) rm "$pin" ;;
         symlink-pin) mv "$pin" "$pin.real"; ln -s "$pin.real" "$pin" ;;
-        binary) smartdns_verification+=$'\n??5??????   /usr/sbin/smartdns' ;;
+        binary) smartdns_verification+=$'\n??5??????   /usr/local/lib/smartdns/smartdns' ;;
         verify-error) smartdns_verify_rc=1 ;;
       esac
       collect_security_audit
@@ -916,8 +1098,8 @@ snapshot >"$work/after"
 cmp "$work/before" "$work/after"
 [[ ! -e "$work/unexpected-apt-cache" ]] || fail 'audit called apt-cache without disabling both disk caches'
 
-# [8] flow. Nothing is written before the risk notice is confirmed; with nothing to do
-# there is no backup directory; a cloud-init skip never stops the remaining items.
+# [8] flow. Declining every action removes the unused backup directory.
+# A cloud-init skip never stops the remaining items.
 await_text() { local i; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do grep -Fq -- "$2" "$1" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
 (
   collect_security_audit() { AUDIT_FINDINGS=(); audit_add B cloud-skip cloud-init 'reason'; }
@@ -927,15 +1109,72 @@ await_text() { local i; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19
   [[ ! -e "$BACKUP_ROOT" ]] || fail 'backup root created without actions'
   grep -Fq '没有 A 级建议项' "$work/flow-none"
 )
+for reply in n y; do
+  (
+    rm -f "$TRUSTED_KEYS_STATE"
+    printf '%s\n%s\n' "$current" "$other" >"$file"
+    chmod 600 "$file"
+    cp "$file" "$work/key-before"
+    session_key=$current_fp
+    expected_question="删除这把公钥？$other_fp $other_comment（ED25519） [y/n] "
+    replies=0
+    : >"$work/tty"
+    # shellcheck disable=SC2317 # Called by the real ask_yes_no.
+    read_tty() {
+      [[ "$1" == "$expected_question" ]] || fail "unexpected question: $1"
+      if (( replies )); then cat "$work/tty"; fi
+      printf '%s\n' "$1"
+      replies=$((replies + 1))
+      if [[ "$reply" == y && "$replies" == 1 ]]; then printf -v "$2" ''; else printf -v "$2" '%s' "$reply"; fi
+    }
+    output="$work/key-flow-$reply"
+    run_security_hardening >"$output"
+    grep -Fxq "$file：没有归属记录，请选择保留哪些；共 2 把" "$output"
+    if grep -Eq '已了解上述风险|保留 .*？|确认删除|关闭 cloud-init 和 Guest Agent 后' "$output"; then fail 'unexpected notice or confirmation'; fi
+    if [[ "$reply" == n ]]; then
+      [[ $(grep -Fxc "$expected_question" "$output") == 1 && ! -s "$work/tty" ]] || fail 'expected one confirmation'
+      cmp "$file" "$work/key-before"
+      [[ -z "$BACKUP_DIR" && -z $(find "$BACKUP_ROOT" -mindepth 1 -print -quit) ]] || fail 'unused backup directory kept'
+    else
+      diff -u <(printf '%s\n' "$expected_question" '请输入 y 确认，或 n 跳过/取消（Ctrl+C 退出）' "$expected_question") \
+        <(grep -Fx -e "$expected_question" -e '请输入 y 确认，或 n 跳过/取消（Ctrl+C 退出）' "$output")
+      grep -Fx -e "$expected_question" -e '请输入 y 确认，或 n 跳过/取消（Ctrl+C 退出）' "$output"
+      [[ $(ssh_public_key_fingerprints "$file") == "$current_fp" ]] || fail 'confirmed key was not deleted'
+      cmp "$BACKUP_DIR/files$file" "$work/key-before"
+    fi
+  )
+  rm -rf -- "$BACKUP_ROOT"
+done
+rm -- "$file"
+
 (
-  collect_security_audit() { AUDIT_FINDINGS=(); audit_add A mail exim4 'x'; }
-  ask_yes_no() { printf '%s\n' "$1" >>"$work/flow-trace"; return 1; }
-  hardening_purge_exim4() { fail 'executed after the risk notice was declined'; }
-  : >"$work/flow-trace"
-  run_security_hardening >"$work/flow-declined"
-  [[ ! -e "$BACKUP_ROOT" ]] || fail 'backup created before confirmation'
-  grep -Fxq '关闭 cloud-init 和 Guest Agent 后，面板上的重置密码等功能可能失效。请确认你在面板上能看到 root 密码，或者自己知道 root 密码。' "$work/flow-declined"
-  [[ $(wc -l <"$work/flow-trace") == 1 ]] || fail 'asked more than the risk question'
+  # shellcheck disable=SC2317 # Called by run_security_hardening.
+  collect_security_audit() {
+    AUDIT_FINDINGS=()
+    audit_add A cloud cloud-init 'cloud fixture'
+    audit_add A qga qemu-guest-agent 'qga fixture'
+  }
+  # shellcheck disable=SC2317 # Called by the real ask_yes_no.
+  read_tty() { printf '%s\n' "$1"; printf -v "$2" n; }
+  run_security_hardening >"$work/risk-flow"
+  [[ -z "$BACKUP_DIR" && -z $(find "$BACKUP_ROOT" -mindepth 1 -print -quit) ]] || fail 'unused backup directory kept'
+  diff -u <(printf '%s\n' 'cloud-init：cloud fixture' "$HARDENING_RISK_NOTICE" '关闭 cloud-init？ [y/n] ' \
+    'qemu-guest-agent：qga fixture' '卸载 QEMU Guest Agent？ [y/n] ') \
+    <(grep -Fx -e 'cloud-init：cloud fixture' -e "$HARDENING_RISK_NOTICE" -e '关闭 cloud-init？ [y/n] ' \
+      -e 'qemu-guest-agent：qga fixture' -e '卸载 QEMU Guest Agent？ [y/n] ' "$work/risk-flow")
+  grep -Fx -e 'cloud-init：cloud fixture' -e "$HARDENING_RISK_NOTICE" -e '关闭 cloud-init？ [y/n] ' "$work/risk-flow"
+  rmdir -- "$BACKUP_ROOT"
+)
+(
+  # shellcheck disable=SC2317 # Called by run_security_hardening.
+  collect_security_audit() { AUDIT_FINDINGS=(); audit_add A agent fixture-agent x; }
+  # shellcheck disable=SC2317 # Called by the real ask_yes_no.
+  read_tty() { printf '%s\n' "$1"; printf -v "$2" n; }
+  run_security_hardening >"$work/agent-only"
+  grep -Fxq '卸载商家 agent 软件包 fixture-agent？ [y/n] ' "$work/agent-only"
+  if grep -Fq "$HARDENING_RISK_NOTICE" "$work/agent-only"; then fail 'agent triggered risk notice'; fi
+  [[ -z "$BACKUP_DIR" ]] || fail 'unused agent backup directory kept'
+  rmdir -- "$BACKUP_ROOT"
 )
 # Real cloud-init detection (mocks from the audit fixture are still active, no other findings).
 audit_mode=negative
@@ -1114,6 +1353,13 @@ systemctl() {
   case "$1" in
     is-enabled)
       if [[ "$*" == *ssh.socket* ]]; then return 1; fi
+      # shellcheck disable=SC2317 # Reached through check_boot_services.
+      if [[ "${mask_timers:-false}" == true ]]; then
+        case "$2" in
+          apt-daily.timer) echo masked; return 1 ;;
+          apt-daily-upgrade.timer) echo masked-runtime; return 1 ;;
+        esac
+      fi
       if grep -Fxq "${@: -1}" "$enabled_file"; then [[ "$*" == *--quiet* ]] || echo enabled
       else [[ "$*" == *--quiet* ]] || echo disabled; return 1; fi ;;
     enable)
@@ -1151,6 +1397,26 @@ if grep -Eq '^(start|restart|enable --now)|ufw enable' "$trace"; then fail 'inac
 PRESERVE_SSH=true
 check_boot_services
 if grep -Fq 'ufw 状态不是 active' <<<"$BOOT_REPORT"; then fail 'preserve mode flagged UFW as a failure'; fi
+(
+  : >"$trace"
+  mask_timers=true
+  BACKUP_DIR="$work/backup"
+  : >"$BACKUP_DIR/boot-before.tsv"
+  check_boot_services
+  if grep -q '^apt-daily' "$BACKUP_DIR/boot-before.tsv"; then fail 'recorded opted-out masked timers'; fi
+  if grep -Eq '^enable apt-daily(-upgrade)?\.timer$' "$trace"; then fail 'tried to enable opted-out masked timers'; fi
+  grep -Fxq 'apt-daily.timer: masked / inactive 已被屏蔽（未选自动安全更新，保留现状）' <<<"$BOOT_REPORT"
+  grep -Fxq 'apt-daily-upgrade.timer: masked-runtime / inactive 已被屏蔽（未选自动安全更新，保留现状）' <<<"$BOOT_REPORT"
+
+  AUTO_SECURITY=true
+  : >"$trace"
+  check_boot_services
+  for unit in apt-daily.timer apt-daily-upgrade.timer; do
+    grep -Fxq "enable $unit" "$trace"
+    grep -Fq '未获得持久自启状态' <<<"$(grep -F "$unit:" <<<"$BOOT_REPORT")"
+  done
+  if grep -Fq '已被屏蔽（未选自动安全更新' <<<"$BOOT_REPORT"; then fail 'selected timers treated as opted out'; fi
+)
 PRESERVE_SSH=false AUTO_SECURITY=true
 ufw() { echo 'Status: active'; }
 

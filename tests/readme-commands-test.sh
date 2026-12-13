@@ -15,7 +15,7 @@ readonly -a FINALS=('bash debian-init.sh' 'sh alpine-init.sh')
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
 run_commands() {
-  local base=$1 mode=$2 line lang command verified scenario index shell_name out err rc scenarios strict_name
+  local base=$1 mode=$2 line lang command verified scenario index shell_name out err rc scenarios strict_name prefix
   local -a lines=()
   mapfile -t lines < <(bash "$repo/.github/scripts/readme-commands.sh" "$repo/README.md")
   [[ ${#lines[@]} -eq 2 ]] || fail "README must contain exactly two commands, found ${#lines[@]}"
@@ -23,7 +23,11 @@ run_commands() {
     line=${lines[$index]}
     lang=${line%%$'\t'*}
     command=${line#*$'\t'}
-    [[ "$command" == "cd \"\$(mktemp -d)\" && B=$OFFICIAL_BASE && "* ]] || fail "command $index does not start with the temp dir and the official base URL"
+    prefix="cd \"\$(mktemp -d)\" && B=$OFFICIAL_BASE && "
+    if [[ "${NAMES[$index]}" == debian-init.sh ]]; then
+      prefix="command -v curl >/dev/null || { apt-get update && apt-get install -y curl ca-certificates; } && $prefix"
+    fi
+    [[ "$command" == "$prefix"* ]] || fail "unexpected command prefix for ${NAMES[$index]}"
     # Two spaces (the sha256sum text format) and the file name with its dots escaped, anchored at the end.
     strict_name=${NAMES[$index]//./\\.}
     [[ "$command" == *"grep '  ${strict_name}\$' SHA256SUMS | sha256sum -c - && "* ]] || fail "command $index does not strictly verify ${NAMES[$index]}"
