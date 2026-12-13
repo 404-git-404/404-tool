@@ -23,6 +23,7 @@ sed "s|/dev/tty|$work/tty|g" "$repo/debian-init.sh" >"$work/installer"
 command -v ssh-keygen >/dev/null 2>&1 || fail 'ssh-keygen is required'
 ssh-keygen -q -t ed25519 -N '' -C fixture -f "$work/fixture-key" >/dev/null
 pub=$(cat "$work/fixture-key.pub")
+pub_fp=$(ssh-keygen -l -f "$work/fixture-key.pub")
 ssh-keygen -q -t ed25519 -N '' -C pasted -f "$work/paste-key" >/dev/null
 paste_pub=$(cat "$work/paste-key.pub")
 paste_fp=$(ssh-keygen -l -f "$work/paste-key.pub")
@@ -80,7 +81,7 @@ use_host() {
   REINSTALL_V4_NETMASK='255.255.255.255' REINSTALL_V4_GW='198.51.100.1' REINSTALL_V4_MAC='02:00:00:00:00:01'
   REINSTALL_V6_MODE='static' REINSTALL_V6_IFACE='eth1' REINSTALL_V6_ADDR='2001:db8:1::a/64'
   REINSTALL_V6_GW='2001:db8:ff::1' REINSTALL_V6_EXTRA='' REINSTALL_V6_MAC='02:00:00:00:00:02'
-  REINSTALL_KEYS=("$pub")
+  REINSTALL_KEYS=("$pub") REINSTALL_KEY_FPS=("$pub_fp") REINSTALL_KEY_HAS_OPTS=(false)
   REINSTALL_ROOT_HASH='$6$fixture$hash'
   REINSTALL_ROOT_PASS='FixturePassword12345'
 }
@@ -125,19 +126,13 @@ paste_fakes() {
   reinstall_drain_tty() { [[ " ${PASTE_MULTI:-} " == *" $REPLY_I "* ]]; }
 }
 
-# The two confirmation prompts of reinstall_confirm answered correctly: the hostname, then the
-# last 4 characters of the root password (use_host: FixturePassword12345).
-hostname_prompt='请输入本机主机名 vps-test 以确认清空整机并重装：'
-pass_prompt='输入密码的最后 4 位: '
-keys_prompt='要去掉哪些公钥？输入编号（空格分隔），直接回车 = 全部保留: '
+disk_prompt='确认重装 vps-test？整块磁盘将被清空 [y/n] '
+pass_prompt='已保存 root 密码，开始重装？ [y/n] '
+keys_prompt='回车 = 全部保留；输入编号 = 去掉这几把（空格分隔）；输入 r = 替换为新公钥: '
+unknown_keys_prompt='回车 = 全部保留；输入 r = 替换为新公钥: '
 confirm_tty() {
-  read_tty() {
-    if [[ "$1" == "$pass_prompt" ]]; then
-      printf -v "$2" '%s' "${REINSTALL_ROOT_PASS: -4}"
-    else
-      printf -v "$2" '%s' "$REINSTALL_HOST"
-    fi
-  }
+  REPLIES=('' y y)
+  paste_fakes
 }
 
 # ---- 1. IPv4 parsing ----------------------------------------------------------
@@ -417,14 +412,13 @@ t_invalid_hostname_flow() {
   grep -Fxq 'd-i netcfg/get_hostname string debian' "$work/preseed-badhost.cfg" || fail 'preseed get_hostname not debian'
   grep -Fxq 'd-i netcfg/hostname string debian' "$work/preseed-badhost.cfg" || fail 'preseed hostname not debian'
   reinstall_generate_password() { :; }
-  REPLIES=('VPS_Test' '2345')
+  REPLIES=('' y y)
   paste_fakes
   reinstall_confirm
-  [[ "$(cat "$work/paste.prompts")" == $'请输入本机主机名 VPS_Test 以确认清空整机并重装：\n'"$pass_prompt" ]] || fail "confirm prompts: $(cat "$work/paste.prompts")"
+  [[ "$(cat "$work/paste.prompts")" == "$unknown_keys_prompt"$'\n确认重装 VPS_Test？整块磁盘将被清空 [y/n] \n'"$pass_prompt" ]] || fail "confirm prompts: $(cat "$work/paste.prompts")"
 }
 expect_ok 'invalid hostname: summary, preseed and confirmation' t_invalid_hostname_flow
 grep -Fq '当前主机名不合法，新系统将使用 debian' "$work/last.out" || fail 'invalid hostname summary line'
-grep -Fq '主机名确认通过' "$work/last.out" || fail 'confirmation with the current hostname failed'
 
 t_valid_hostname_summary() {
   use_host
@@ -435,7 +429,7 @@ t_valid_hostname_summary() {
   reinstall_print_summary
 }
 expect_ok 'valid hostname summary' t_valid_hostname_summary
-box_text "$work/last.out" | grep -Fxq '主机名：vps-test（新系统用小写；确认时请输入本机主机名 VPS-Test）' || fail 'lowercased hostname not explained'
+box_text "$work/last.out" | grep -Fxq '主机名：vps-test（新系统用小写）' || fail 'lowercased hostname not explained'
 grep -Fq 'IPv6：不配置（当前系统没有 IPv6 默认路由；若面板分配了 IPv6，重装后需手动添加）' "$work/last.out" || fail 'missing IPv6 no-default-route guidance'
 if grep -Fq '不合法' "$work/last.out"; then fail 'valid hostname reported as invalid'; fi
 if grep -Fq '将先安装 gpgv' "$work/last.out"; then fail 'gpgv line shown although gpgv is present'; fi
@@ -450,10 +444,11 @@ t_hostname_case_summary() {
   reinstall_print_summary
 }
 expect_ok 'hostname case note on one line' t_hostname_case_summary 'x9wnrZWh'
-box_text "$work/last.out" | grep -Fxq '主机名：x9wnrzwh（新系统用小写；确认时请输入本机主机名 x9wnrZWh）' || fail 'short hostname note not on one line'
-expect_ok 'hostname case note on its own line' t_hostname_case_summary 'Vps-Test-Long-Name'
+box_text "$work/last.out" | grep -Fxq '主机名：x9wnrzwh（新系统用小写）' || fail 'short hostname note not on one line'
+long_hostname="V$(printf 'x%.0s' {1..58})"
+expect_ok 'hostname case note on its own line' t_hostname_case_summary "$long_hostname"
 box_text "$work/last.out" >"$work/summary.text"
-grep -Fx -A 1 '主机名：vps-test-long-name' "$work/summary.text" | tail -n 1 | grep -Fxq '（新系统用小写；确认时请输入本机主机名 Vps-Test-Long-Name）' ||
+grep -Fx -A 1 "主机名：${long_hostname,,}" "$work/summary.text" | tail -n 1 | grep -Fxq '（新系统用小写）' ||
   fail "long hostname note not on the next line: $(grep -F -A 1 '主机名：' "$work/summary.text")"
 expect_ok 'hostname without a case difference' t_hostname_case_summary 'vps-test'
 box_text "$work/last.out" | grep -Fxq '主机名：vps-test' || fail 'lowercase hostname line changed'
@@ -886,8 +881,8 @@ t_missing_gpgv_flow() {
   REINSTALL_TEST_MODE='dry-run'
   REINSTALL_NEED_GPGV=true
   reinstall_generate_password() { :; }
-  # dry-run asks for the hostname and the password's last 4 characters too (a wrong one first).
-  REPLIES=('vps-test' '2346' '2345')
+  # dry-run asks both confirmation questions, including a re-ask after Enter.
+  REPLIES=('' y '' y)
   paste_fakes
   apt_get() {
     local IFS=' '
@@ -895,8 +890,8 @@ t_missing_gpgv_flow() {
     [[ "$REINSTALL_ARMED" == false && ! -e "$REINSTALL_BOOT_TMP_DIR" ]] || fail 'gpgv installed after arming'
   }
   run_reinstall
-  (( REPLY_I == 3 )) || fail "dry-run confirmation asked $REPLY_I times"
-  [[ "$(cat "$work/paste.prompts")" == "$hostname_prompt"$'\n'"$pass_prompt"$'\n'"$pass_prompt" ]] || fail "dry-run prompts: $(cat "$work/paste.prompts")"
+  (( REPLY_I == 4 )) || fail "dry-run confirmation asked $REPLY_I times"
+  [[ "$(cat "$work/paste.prompts")" == "$unknown_keys_prompt"$'\n'"$disk_prompt"$'\n'"$pass_prompt"$'\n'"$pass_prompt" ]] || fail "dry-run prompts: $(cat "$work/paste.prompts")"
   [[ "$REINSTALL_NEED_GPGV" == false ]] || fail 'gpgv still flagged after install'
   [[ ! -e "$REINSTALL_BOOT_DIR" && ! -e "$REINSTALL_BOOT_TMP_DIR" ]] || fail 'dry-run with gpgv install left files'
 }
@@ -1359,7 +1354,6 @@ t_keys() {
   printf 'paste=%s reason=%s\n' "$REINSTALL_KEYS_NEED_PASTE" "$REINSTALL_KEYS_PASTE_REASON"
 }
 unusable_reason='已有公钥都不能用于新系统登录（带 command=/restrict 限制，或是 Debian 13 不再支持的 ssh-dss）'
-pub_fp=$(ssh-keygen -l -f "$work/fixture-key.pub")
 # OpenSSH 10 (Debian 13) can neither generate nor read DSA keys, so ssh-dss lines get a stand-in
 # fingerprint; every other key still goes to the real ssh-keygen.
 dss_line='ssh-dss AAAAB3NzaC1kc3M= old-dsa'
@@ -1809,9 +1803,7 @@ t_keys_file_unset() {
 expect_ok 'no keys file switch' t_keys_file_unset
 if grep -Fq '测试：公钥文件改读' "$work/last.out"; then fail 'keys file line shown without the switch'; fi
 
-# ---- hostname confirmation and the ready box ------------------------------------
-# t_confirm <reply>...: reinstall_confirm with the fixture password and a scripted terminal; every
-# reply must be used.
+# ---- confirmation and the password box ------------------------------------------
 t_confirm() {
   use_host
   UI_WIDTH=200 # Keep each box line whole for grep.
@@ -1820,79 +1812,26 @@ t_confirm() {
   reinstall_generate_password() { :; }
   reinstall_confirm
   (( REPLY_I == ${#REPLIES[@]} )) || fail "only $REPLY_I of ${#REPLIES[@]} replies used"
+  printf 'confirmed both questions\n'
 }
-expect_ok 'hostname: empty asks again, then passes' t_confirm '' '  ' 'vps-test' '2345'
-grep -Fq '主机名确认通过' "$work/last.out" || fail 'hostname confirmation after re-ask'
-# Each write to the terminal stand-in replaces it, so only the last hint is left to check.
-grep -Fxq '请输入主机名 vps-test 以确认，或 Ctrl+C 退出' "$work/tty" || fail 'hostname re-ask hint'
-[[ "$(grep -Fxc -- "$hostname_prompt" "$work/paste.prompts")" == 3 ]] || fail 'empty hostname not asked again'
-if grep -Fq '输错将取消' "$work/tty" "$work/last.out"; then fail 'old cancel hint still shown'; fi
+expect_ok 'confirm: Enter and invalid replies re-ask both questions' t_confirm '' '' x ' YeS ' '' x y
+grep -Fxq 'confirmed both questions' "$work/last.out" || fail 'two yes answers did not continue'
+[[ "$(prompt_count "$disk_prompt")" == 3 && "$(prompt_count "$pass_prompt")" == 3 ]] ||
+  fail "confirmation prompts: $(cat "$work/paste.prompts")"
+grep -Fxq '请输入 y 确认，或 n 跳过/取消（Ctrl+C 退出）' "$work/tty" || fail 'confirmation re-ask hint'
+if grep -Eq '请输入本机主机名|最后 4 位' "$work/last.out" "$work/paste.prompts"; then fail 'old confirmation prompt'; fi
+if grep -Eq '确认主机名|主机名确认|请输入本机主机名|最后 4 位|asks for the current `hostname -s`' "$repo/debian-init.sh"; then fail 'old confirmation text left in debian-init.sh'; fi
 : >"$work/tty"
 
-# A wrong hostname (case included) only asks again; nothing exits. Control characters are removed
-# from the echoed input and it is cut to 64 characters; blanks around the hostname are ignored.
-long_host=$(printf 'x%.0s' {1..80})
-expect_ok 'hostname: mismatch asks again, then passes' t_confirm 'VPS-TEST' $'bad\e[31m\tname' "$long_host" ' vps-test ' '2345'
-for line in \
-  '[WARN] 输入的「VPS-TEST」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出' \
-  '[WARN] 输入的「bad[31mname」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出' \
-  "[WARN] 输入的「${long_host:0:64}」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出"; do
-  grep -Fxq -- "$line" "$work/last.out" || fail "mismatch warning: $line"
-done
-[[ "$(grep -c '不一致（区分大小写）' "$work/last.out")" == 3 ]] || fail 'mismatch warning count'
-[[ "$(grep -Fxc -- "$hostname_prompt" "$work/paste.prompts")" == 4 ]] || fail 'mismatch not asked again'
-grep -Fq '主机名确认通过' "$work/last.out" || fail 'hostname not confirmed after mismatches'
-if grep -Fq '已取消，未做任何修改' "$work/last.out"; then fail 'mismatch still cancels'; fi
-if grep -Fq '输错将取消' "$work/tty" "$work/last.out"; then fail 'old cancel hint still shown'; fi
-: >"$work/tty"
-
-# The echo counts characters, not bytes: 65 multibyte characters show as 64 whole ones; a UTF-8
-# control (U+0085) is removed; invalid UTF-8 bytes neither break the flow nor reach the echo.
-wide_host=$(printf '界%.0s' {1..65})
-expect_ok 'hostname: echo of UTF-8 input' t_confirm "$wide_host" $'a\xc2\x85b' $'x\xff\xfey' 'vps-test' '2345'
-for line in \
-  "[WARN] 输入的「$(printf '界%.0s' {1..64})」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出" \
-  '[WARN] 输入的「ab」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出' \
-  '[WARN] 输入的「xy」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出'; do
-  grep -Fxq -- "$line" "$work/last.out" || fail "UTF-8 mismatch warning: $line"
-done
-grep '不一致（区分大小写）' "$work/last.out" >"$work/utf8.warn" || true
-[[ "$(wc -l <"$work/utf8.warn")" == 3 ]] || fail 'UTF-8 mismatch warning count'
-iconv -f UTF-8 -t UTF-8 "$work/utf8.warn" >/dev/null 2>&1 || fail 'UTF-8 mismatch warning is not valid UTF-8'
-[[ "$(grep -Fxc -- "$hostname_prompt" "$work/paste.prompts")" == 4 ]] || fail 'UTF-8 mismatch not asked again'
-grep -Fq '主机名确认通过' "$work/last.out" || fail 'hostname not confirmed after UTF-8 mismatches'
-# The comparison still uses the raw input: a hostname with a control character inside is no match.
-expect_ok 'hostname: control character inside is no match' t_confirm $'vps\xc2\x85-test' 'vps-test' '2345'
-grep -Fxq '[WARN] 输入的「vps-test」与主机名 vps-test 不一致（区分大小写），请重新输入，或 Ctrl+C 退出' "$work/last.out" ||
-  fail 'control character inside the hostname accepted'
-: >"$work/tty"
-
-# Both confirmation prompts are styled as warnings (whole line bold yellow when colored).
-t_confirm_style() {
-  use_host
-  reinstall_generate_password() { :; }
-  read_tty() {
-    [[ "${3:-}" == warn ]] || fail "prompt not styled as a warning: $1"
-    if [[ "$1" == "$pass_prompt" ]]; then printf -v "$2" '%s' 2345; else printf -v "$2" '%s' vps-test; fi
-  }
-  reinstall_confirm
-}
-expect_ok 'confirmation prompt style' t_confirm_style
-
-# Root password: its own box after the hostname, then the last 4 characters (case-sensitive,
-# blanks around ignored); anything else asks again.
-expect_ok 'password: wrong tail asks again' t_confirm 'vps-test' '' '2346' '12345' ' 2345 '
-[[ "$(grep -Fxc -- "$pass_prompt" "$work/paste.prompts")" == 4 ]] || fail 'password tail not asked again'
-[[ "$(grep -Fxc '[WARN] 与密码最后 4 位不一致，请对照上面的密码重新输入。' "$work/last.out")" == 3 ]] || fail 'password tail warning count'
 password_box=(
   '请现在保存 root 密码'
   'root 密码：FixturePassword12345'
   '仅用于 VNC 控制台登录；重装后商家面板显示的旧密码会失效'
-  '复制保存好后，输入密码的最后 4 位继续（区分大小写）'
+  '复制保存好后再继续'
   'Ctrl+C 退出，不会开始重装'
 )
-prev=$(grep -Fn '主机名确认通过' "$work/last.out" | head -n 1 | cut -d: -f1)
-[[ -n "$prev" ]] || fail 'hostname not confirmed before the password box'
+prev=$(grep -Fn '重装摘要' "$work/last.out" | head -n 1 | cut -d: -f1)
+[[ -n "$prev" ]] || fail 'summary missing before the password box'
 for line in "${password_box[@]}"; do
   n=$(awk -v s="$line" -v p="$prev" 'NR > p && index($0, s) {print NR; exit}' "$work/last.out")
   [[ -n "$n" ]] || fail "password box line missing or out of order: $line"
@@ -1906,24 +1845,13 @@ done
 t_password_box_72() {
   use_host
   UI_WIDTH=72
-  REPLIES=('2345')
+  REPLIES=(y)
   paste_fakes
   reinstall_confirm_password
 }
 expect_ok 'password box at 72 columns' t_password_box_72
 [[ "$(box_text "$work/last.out" | grep -Fx -A 4 '请现在保存 root 密码' | grep -v '请现在保存' | head -n 4)" == "$(printf '%s\n' "${password_box[@]:1}")" ]] ||
   fail "password box wraps at 72 columns: $(cat "$work/last.out")"
-t_password_case() {
-  use_host
-  REINSTALL_ROOT_PASS='FixturePasswordAbCd'
-  REPLIES=('vps-test' 'abcd' 'ABCD' 'AbCd')
-  paste_fakes
-  reinstall_generate_password() { :; }
-  reinstall_confirm
-  (( REPLY_I == 4 )) || fail "password case asked $REPLY_I times"
-}
-expect_ok 'password: tail is case-sensitive' t_password_case
-[[ "$(grep -c '与密码最后 4 位不一致' "$work/last.out")" == 2 ]] || fail 'case-different tail accepted'
 
 # ---- key selection --------------------------------------------------------------
 fp_of() { ssh-keygen -l -f - <<<"$1"; }
@@ -1952,34 +1880,42 @@ t_select() {
   (( REPLY_I == ${#REPLIES[@]} )) || fail "only $REPLY_I of ${#REPLIES[@]} replies used"
   printf 'keys=%s pasted=%s deselected=%s opts=%s session=%s\n' "${#REINSTALL_KEYS[@]}" "$REINSTALL_KEY_PASTED_INDEX" \
     "$REINSTALL_KEYS_DESELECTED" "$(reinstall_join "${REINSTALL_KEY_HAS_OPTS[@]}")" "$REINSTALL_SESSION_FP"
+  printf 'replaced=%s\n' "$REINSTALL_KEYS_REPLACED"
   for line in "${REINSTALL_KEYS[@]}"; do printf 'line=%s\n' "$line"; done
   reinstall_print_summary
   reinstall_write_authorized_keys "$work/select.written"
 }
-unknown_line='无法确定当前会话使用的钥匙：为防止被锁在新系统外，全部 2 把公钥都会带到新系统'
+unknown_line='无法确定当前会话使用的钥匙：不能去掉公钥，只能全部保留或替换为新公钥'
 
-expect_ok 'keys: a single key is not asked' t_select "$pub_sha" -1 "$pub" --
+expect_ok 'keys: a single protected key is listed and cannot be removed' t_select "$pub_sha" -1 "$pub" -- 1 ''
 grep -Fxq "keys=1 pasted=-1 deselected=0 opts=false session=$pub_sha" "$work/last.out" || fail 'single key state'
-if grep -Fq '无法确定当前会话' "$work/last.out" || grep -Fq '现有公钥' "$work/last.out"; then fail 'single key: list or log shown'; fi
-grep -Fq "[1] $pub_fp" "$work/last.out" || fail 'single key: summary numbering'
+grep -Fq '现有公钥' "$work/last.out" || fail 'single key: list missing'
+grep -Fq "[1] $pub_fp（当前会话，不能去掉）" "$work/last.out" || fail 'single key: session marker missing'
+grep -Fxq '[WARN] 第 1 把是当前会话使用的钥匙，不能去掉。' "$work/last.out" || fail 'single key: removal allowed'
+[[ "$(prompt_count "$keys_prompt")" == 2 ]] || fail 'single key: did not re-ask'
+[[ "$(cat "$work/select.written")" == "$pub" ]] || fail 'single key: Enter did not keep the key'
 
-expect_ok 'keys: unknown session key keeps all' t_select '' -1 "$pub" "$second_pub" --
+expect_ok 'keys: unknown session refuses numbers and Enter keeps all' t_select '' -1 "$pub" "$second_pub" -- 1 ''
 grep -Fxq "[INFO] $unknown_line" "$work/last.out" || fail 'unknown session: log line'
 grep -Fxq 'keys=2 pasted=-1 deselected=0 opts=false false session=' "$work/last.out" || fail 'unknown session state'
-if grep -Fq '现有公钥' "$work/last.out"; then fail 'unknown session: list shown'; fi
-expect_ok 'keys: session key not in the list keeps all' t_select 'SHA256:notInTheList' -1 "$pub" "$second_pub" --
+grep -Fq '现有公钥' "$work/last.out" || fail 'unknown session: list missing'
+grep -Fxq '[WARN] 无法确定当前会话使用的钥匙，不能去掉；回车 = 全部保留，输入 r = 替换为新公钥。' "$work/last.out" ||
+  fail 'unknown session: removal warning'
+[[ "$(prompt_count "$unknown_keys_prompt")" == 2 ]] || fail 'unknown session: did not re-ask'
+expect_ok 'keys: session key not in the list keeps all' t_select 'SHA256:notInTheList' -1 "$pub" "$second_pub" -- ''
 grep -Fxq "[INFO] $unknown_line" "$work/last.out" || fail 'session key not listed: log line'
 # The session key only matches a line that cannot log in to the new system: keep everything.
-expect_ok 'keys: session key only on a restricted line keeps all' t_select "$pub_sha" -1 "$second_pub" "restrict $pub" --
+expect_ok 'keys: session key only on a restricted line keeps all' t_select "$pub_sha" -1 "$second_pub" "restrict $pub" -- ''
 grep -Fxq "[INFO] $unknown_line" "$work/last.out" || fail 'restricted session key: log line'
 grep -Fxq 'keys=2 pasted=-1 deselected=0 opts=false true session='"$pub_sha" "$work/last.out" || fail 'restricted session key state'
 # Any option on the only session line (expiry-time= here) is enough to keep everything: options
 # are not judged one by one.
-expect_ok 'keys: session key only with expiry-time= keeps all' t_select "$pub_sha" -1 "expiry-time=\"20990101\" $pub" "$second_pub" --
+expect_ok 'keys: session key only with expiry-time= keeps all' t_select "$pub_sha" -1 "expiry-time=\"20990101\" $pub" "$second_pub" -- ''
 grep -Fxq "[INFO] $unknown_line" "$work/last.out" || fail 'expiry-time session key: log line'
 grep -Fxq 'keys=2 pasted=-1 deselected=0 opts=true false session='"$pub_sha" "$work/last.out" || fail 'expiry-time session key state'
-if grep -Fq '现有公钥' "$work/last.out"; then fail 'expiry-time session key: list shown'; fi
-[[ ! -s "$work/paste.prompts" ]] || fail 'expiry-time session key: asked'
+grep -Fq '现有公钥' "$work/last.out" || fail 'expiry-time session key: list missing'
+if grep -Fq '（当前会话，不能去掉）' "$work/last.out"; then fail 'expiry-time session key: session marked'; fi
+[[ "$(prompt_count "$unknown_keys_prompt")" == 1 ]] || fail 'expiry-time session key: wrong prompt'
 # A from= line plus a plain line of the same key: asked, and both lines stay.
 expect_ok 'keys: session key with from= and a plain copy is asked' t_select "$pub_sha" -1 "from=\"198.51.100.0/24\" $pub" "$second_pub" "$pub" -- '1' '3' '2'
 [[ "$(awk '/现有公钥/ {b=1} /重装摘要/ {b=0} b && /（当前会话，不能去掉）/ {c++} END {print c+0}' "$work/last.out")" == 2 ]] || fail 'from= case: session marker count'
@@ -2031,10 +1967,10 @@ for scenario in sshd sshd-session; do
   grep -Fxq '[WARN] 第 1 把是当前会话使用的钥匙，不能去掉。' "$work/last.out" || fail "$scenario: session key removable"
 done
 for scenario in no-sshd gone journal-fail many; do
-  expect_ok "keys: real session lookup ($scenario) keeps all" t_session "$scenario" -1 "$pub" "$second_pub" --
+  expect_ok "keys: real session lookup ($scenario) keeps all" t_session "$scenario" -1 "$pub" "$second_pub" -- ''
   grep -Fxq "[INFO] $unknown_line" "$work/last.out" || fail "$scenario: log line"
   grep -Fxq 'keys=2 pasted=-1 deselected=0 opts=false false session=' "$work/last.out" || fail "$scenario: state"
-  [[ ! -s "$work/paste.prompts" ]] || fail "$scenario: asked"
+  [[ "$(prompt_count "$unknown_keys_prompt")" == 1 ]] || fail "$scenario: wrong prompt"
 done
 
 # Invalid answers and the session key are refused and asked again; then two keys are left out.
@@ -2047,7 +1983,7 @@ for line in \
   awk -v s="$line" '/现有公钥/ {b=1} b && index($0, s) {f=1} END {exit !f}' "$work/last.out" || fail "key list line: $line"
 done
 [[ "$(grep -Fxc '[WARN] 第 1 把是当前会话使用的钥匙，不能去掉。' "$work/last.out")" == 2 ]] || fail 'session key removal not refused twice'
-[[ "$(grep -Fxc '[WARN] 请输入 1～3 之间的编号，用空格分隔、不要重复；直接回车 = 全部保留。' "$work/last.out")" == 6 ]] || fail 'invalid answers not refused'
+[[ "$(grep -Fxc '[WARN] 请输入 1～3 之间的编号，用空格分隔、不要重复；直接回车 = 全部保留；输入 r = 替换为新公钥。' "$work/last.out")" == 6 ]] || fail 'invalid answers not refused'
 [[ "$(grep -Fxc -- "$keys_prompt" "$work/paste.prompts")" == 9 ]] || fail 'key prompt count'
 grep -Fxq "keys=1 pasted=-1 deselected=2 opts=false session=$pub_sha" "$work/last.out" || fail 'state after leaving two keys out'
 grep -Fxq '[INFO] 已按你的选择去掉 2 把公钥，带到新系统 1 把' "$work/last.out" || fail 'deselect log'
@@ -2081,7 +2017,7 @@ awk -v s="[1] ${paste_fp}（当场粘贴）" '/重装摘要/ {b=1} b && index($0
 [[ "$(cat "$work/select.written")" == "$paste_pub"$'\n'"$pub" ]] || fail 'pasted first case: written authorized_keys'
 # Full-width comma and full-width space are not separators: asked again.
 expect_ok 'keys: full-width separators asked again' t_select "$pub_sha" -1 "$pub" "$second_pub" "$paste_pub" -- '2，3' '2　3' '2 3'
-[[ "$(grep -Fxc '[WARN] 请输入 1～3 之间的编号，用空格分隔、不要重复；直接回车 = 全部保留。' "$work/last.out")" == 2 ]] || fail 'full-width separators not refused'
+[[ "$(grep -Fxc '[WARN] 请输入 1～3 之间的编号，用空格分隔、不要重复；直接回车 = 全部保留；输入 r = 替换为新公钥。' "$work/last.out")" == 2 ]] || fail 'full-width separators not refused'
 grep -Fxq "keys=1 pasted=-1 deselected=2 opts=false session=$pub_sha" "$work/last.out" || fail 'state after full-width separators'
 
 # Every line with the session key's fingerprint stays, restricted copies included.
@@ -2099,32 +2035,138 @@ t_select_file() {
   FAKE_SESSION_FP=$pub_sha
   REINSTALL_AUTHORIZED_KEYS="$work/ak-select"
   reinstall_check_keys
-  REPLIES=('1 3')
+  REPLIES=("$@")
   paste_fakes
   reinstall_select_keys
   reinstall_write_authorized_keys "$work/select.written"
 }
-expect_ok 'keys: selection from the authorized_keys file' t_select_file
+expect_ok 'keys: selection from the authorized_keys file' t_select_file '1 3'
 cmp -s -- "$work/ak-select" "$work/ak-select.before" || fail 'key selection changed the authorized_keys on this machine'
 [[ "$(cat "$work/select.written")" == "$pub" ]] || fail "file selection: written $(cat "$work/select.written")"
 
-# In reinstall_confirm the selection comes before the summary, then the hostname and the password.
+expect_ok 'keys: replacing keys leaves the current authorized_keys file intact' t_select_file r "$paste_pub" n
+cmp -s -- "$work/ak-select" "$work/ak-select.before" || fail 'key replacement changed the authorized_keys on this machine'
+[[ "$(cat "$work/select.written")" == "$paste_pub" ]] || fail 'file replacement: wrong new authorized_keys'
+
+# In reinstall_confirm the selection comes before the summary and both confirmations.
 t_confirm_keys() {
   FAKE_SESSION_FP=$pub_sha
   use_host
   UI_WIDTH=200
   REINSTALL_KEYS=("$pub" "$second_pub") REINSTALL_KEY_FPS=("$pub_fp" "$second_fp") REINSTALL_KEY_HAS_OPTS=(false false)
-  REPLIES=('2' 'vps-test' '2345')
+  REPLIES=('2' y y)
   paste_fakes
   reinstall_generate_password() { :; }
   reinstall_confirm
   (( REPLY_I == 3 )) || fail "confirm with keys asked $REPLY_I times"
 }
-expect_ok 'confirm: key selection, summary, hostname, password' t_confirm_keys
-[[ "$(cat "$work/paste.prompts")" == "$keys_prompt"$'\n'"$hostname_prompt"$'\n'"$pass_prompt" ]] || fail "confirm prompt order: $(cat "$work/paste.prompts")"
-awk '/现有公钥/ {k=NR} /已按你的选择去掉 1 把公钥/ {l=NR} /重装摘要/ {s=NR} /主机名确认通过/ {h=NR} /请现在保存 root 密码/ {p=NR} END {exit !(k && l && s && h && p && k < l && l < s && s < h && h < p)}' "$work/last.out" ||
+expect_ok 'confirm: key selection, summary, disk wipe, password saved' t_confirm_keys
+[[ "$(cat "$work/paste.prompts")" == "$keys_prompt"$'\n'"$disk_prompt"$'\n'"$pass_prompt" ]] || fail "confirm prompt order: $(cat "$work/paste.prompts")"
+awk '/现有公钥/ {k=NR} /已按你的选择去掉 1 把公钥/ {l=NR} /重装摘要/ {s=NR} /请现在保存 root 密码/ {p=NR} END {exit !(k && l && s && p && k < l && l < s && s < p)}' "$work/last.out" ||
   fail 'confirm output order'
 grep -Fq 'SSH 端口 22；公钥 1 把（丢弃 0 行）（按你的选择去掉 1 把）' "$work/last.out" || fail 'confirm summary after the selection'
+
+# After the preflight paste there is no additional key-selection question.
+t_paste_skips_selection() {
+  t_paste "$work/ak-command" "$paste_pub" y
+  reinstall_select_keys
+}
+expect_ok 'keys: the preflight paste skips the numbered list' t_paste_skips_selection
+if grep -Fq '现有公钥' "$work/last.out"; then fail 'numbered list shown after the preflight paste'; fi
+
+# Replacement is available without a known session key. Only the new keys are kept, in order.
+new_first='粘贴第 1 把新公钥（直接回车结束）: '
+new_second='粘贴第 2 把新公钥（直接回车结束）: '
+more_keys='继续粘贴下一把？[y/N]（回车 = 结束）: '
+expect_ok 'keys: replace all keys without a known session key' t_select '' -1 "$pub" "restrict $pub" "pty $pub" -- \
+  r "$paste_pub" x ' YeS ' "  $second_pub  " ''
+[[ "$(cat "$work/paste.prompts")" == "$unknown_keys_prompt"$'\n'"$new_first"$'\n'"$more_keys"$'\n'"$more_keys"$'\n'"$new_second"$'\n'"$more_keys" ]] ||
+  fail "replacement prompts: $(cat "$work/paste.prompts")"
+grep -Fxq '将用新粘贴的公钥替换原有的全部 3 把；新系统只带新粘贴的公钥，当前机器不改。' "$work/last.out" || fail 'replacement notice'
+grep -Fxq '每次粘贴一把（一整行，例如 ssh-ed25519 AAAA... 备注），直接回车结束。' "$work/last.out" || fail 'replacement paste instructions'
+grep -Fxq '请输入 y 继续，或直接回车结束' "$work/last.out" || fail 'replacement continuation re-ask'
+grep -Fxq 'keys=2 pasted=-1 deselected=0 opts=false false session=' "$work/last.out" || fail 'replacement key state'
+grep -Fxq 'replaced=3' "$work/last.out" || fail 'replacement count'
+grep -Fxq '[INFO] 已替换为 2 把新公钥，原有 3 把不带到新系统' "$work/last.out" || fail 'replacement result'
+grep -Fq 'SSH 端口 22；公钥 2 把（已替换为新公钥，原有 3 把不带到新系统）' "$work/last.out" || fail 'replacement summary'
+grep -Fq "[1] $paste_fp（当场粘贴）" "$work/last.out" || fail 'first replacement marker'
+grep -Fq "[2] $second_fp（当场粘贴）" "$work/last.out" || fail 'second replacement marker'
+[[ "$(grep -Fc '请在你的电脑上运行 ssh-keygen -lf ~/.ssh/id_ed25519.pub（换成你的公钥文件），确认指纹一致' "$work/last.out")" == 2 ]] ||
+  fail 'replacement fingerprint guidance'
+[[ "$(cat "$work/select.written")" == "$paste_pub"$'\n'"$second_pub" ]] || fail 'replacement authorized_keys'
+
+expect_ok 'keys: empty first paste abandons replacement' t_select "$pub_sha" -1 "$pub" "restrict $pub" -- ' R ' '' ''
+[[ "$(cat "$work/paste.prompts")" == "$keys_prompt"$'\n'"$new_first"$'\n'"$keys_prompt" ]] || fail 'abandon did not return to key selection'
+grep -Fxq '[INFO] 未粘贴任何公钥，已放弃替换' "$work/last.out" || fail 'abandon message'
+grep -Fxq "keys=2 pasted=-1 deselected=0 opts=false true session=$pub_sha" "$work/last.out" || fail 'abandon changed the key state'
+grep -Fxq 'replaced=0' "$work/last.out" || fail 'abandon changed the replacement count'
+[[ "$(cat "$work/select.written")" == "$pub"$'\n'"restrict $pub" ]] || fail 'abandon changed the keys'
+
+# Fingerprints, not comments, identify duplicate pastes. Enter at the next key prompt finishes.
+expect_ok 'keys: duplicate replacement fingerprint is ignored' t_select "$pub_sha" -1 "$pub" -- \
+  r "$paste_pub" y "${paste_pub% *} different-comment" ''
+grep -Fxq '[WARN] 这把已经粘贴过了' "$work/last.out" || fail 'duplicate paste warning'
+[[ "$(prompt_count "$new_second")" == 2 && "$(prompt_count "$more_keys")" == 1 ]] || fail 'duplicate paste advanced the prompt'
+[[ "$(cat "$work/select.written")" == "$paste_pub" ]] || fail 'duplicate paste changed the written key'
+
+PASTE_MULTI=3 expect_ok 'keys: replacement uses the original paste validation' t_select '' -1 "$pub" -- \
+  r '-----BEGIN OPENSSH PRIVATE KEY-----' "$second_pub" "$dss_line" "restrict $paste_pub" 'ssh-ed25519 not-base64!' "$paste_pub" ' NO '
+for warning in \
+  '这是私钥，不是公钥！请粘贴 .pub 文件的内容；这把私钥已经显示在屏幕上，建议更换' \
+  '检测到多行内容，请只粘贴一行公钥' \
+  'ssh-dss（DSA）公钥在 Debian 13 上已不能使用，请换一把 ed25519 或 RSA 公钥' \
+  '请只粘贴 .pub 文件里的公钥，不要带 from=、command= 等选项' \
+  '公钥无效，请重新粘贴（直接回车放弃替换）'; do
+  grep -Fxq "[WARN] $warning" "$work/last.out" || fail "replacement warning: $warning"
+done
+[[ "$(prompt_count "$new_first")" == 6 && "$(prompt_count "$more_keys")" == 1 ]] || fail 'invalid replacement advanced the prompt'
+[[ "$(cat "$work/select.written")" == "$paste_pub" ]] || fail 'invalid replacement reached authorized_keys'
+
+expect_ok 'keys: Enter after an invalid second paste keeps the first replacement' t_select '' -1 "$pub" -- r "$paste_pub" y 'not a key' ''
+grep -Fxq '[WARN] 公钥无效，请重新粘贴（直接回车结束）' "$work/last.out" || fail 'invalid second replacement hint'
+[[ "$(cat "$work/select.written")" == "$paste_pub" ]] || fail 'Enter after invalid second paste lost the first replacement'
+
+# Exercise the real terminal through the key list and both confirmation questions. All keys
+# and the password shown here are test fixtures.
+cat >"$work/pty-confirm.sh" <<PROBE
+source "$repo/debian-init.sh"
+trap - EXIT ERR HUP INT TERM
+reinstall_generate_password() { REINSTALL_ROOT_PASS='FixturePassword12345'; }
+audit_session_key() { [[ "\$REINSTALL_PTY_CASE" != replace ]] || return 1; printf '%s\n' '$pub_sha'; }
+REINSTALL_HOST='VPS-Test' REINSTALL_NEW_HOST='vps-test' REINSTALL_HOST_VALID=true
+REINSTALL_DISK=vda REINSTALL_DISK_SIZE=40G
+REINSTALL_KEYS=('$pub') REINSTALL_KEY_FPS=('$pub_fp') REINSTALL_KEY_HAS_OPTS=(false)
+if [[ "\$REINSTALL_PTY_CASE" != single ]]; then
+  REINSTALL_KEYS+=('restrict $pub') REINSTALL_KEY_FPS+=('$pub_fp') REINSTALL_KEY_HAS_OPTS+=(true)
+fi
+UI_WIDTH=130
+reinstall_confirm
+printf 'confirmed both questions\n'
+PROBE
+
+REINSTALL_PTY_CASE=single pty_run "$work/pty-confirm.sh" "$work/pty-confirm-single.out" @0.5 '1\n' @0.5 '\n' @0.5 'n\n'
+grep -Fq "$keys_prompt" "$work/pty-confirm-single.out.txt" || fail 'PTY single key: selection prompt'
+grep -Fq '第 1 把是当前会话使用的钥匙，不能去掉。' "$work/pty-confirm-single.out.txt" || fail 'PTY single key: removal allowed'
+grep -Fq '确认重装 VPS-Test？整块磁盘将被清空 [y/n] ' "$work/pty-confirm-single.out.txt" || fail 'PTY single key: disk prompt'
+grep -Fq '已取消，未做任何修改' "$work/pty-confirm-single.out.txt" || fail 'PTY single key: cancellation'
+
+REINSTALL_PTY_CASE=multiple pty_run "$work/pty-confirm.sh" "$work/pty-confirm-multiple.out" @0.5 '\n' @0.5 'y\n' @0.5 'y\n'
+grep -Fq "$keys_prompt" "$work/pty-confirm-multiple.out.txt" || fail 'PTY multiple keys: selection prompt'
+grep -Fxq 'confirmed both questions' "$work/pty-confirm-multiple.out.txt" || fail 'PTY multiple keys: both confirmations'
+
+REINSTALL_PTY_CASE=replace pty_run "$work/pty-confirm.sh" "$work/pty-confirm-replace.out" \
+  @0.5 'r\n' @0.5 "$paste_pub\\n" @1 'y\n' @0.5 "$second_pub\\n" @1 '\n' @0.5 'y\n' @0.5 'n\n'
+grep -Fq "$unknown_keys_prompt" "$work/pty-confirm-replace.out.txt" || fail 'PTY replacement: selection prompt'
+grep -Fq "$new_second" "$work/pty-confirm-replace.out.txt" || fail 'PTY replacement: second paste prompt'
+awk -v pass="$pass_prompt" '
+  /已替换为 2 把新公钥/ {r=NR}
+  /重装摘要/ {s=NR}
+  /确认重装 VPS-Test？整块磁盘将被清空 \[y\/n\]/ {d=NR}
+  /请现在保存 root 密码/ {p=NR}
+  index($0, pass) {y=NR}
+  /已取消，未做任何修改/ {c=NR}
+  END {exit !(r && s && d && p && y && c && r < s && s < d && d < p && p < y && y < c)}
+' "$work/pty-confirm-replace.out.txt" || fail 'PTY replacement: summary, confirmation or cancellation out of order'
 
 t_ready() {
   use_host
@@ -2229,34 +2271,38 @@ t_empty_release() {
 expect_die 'empty Release.verified' 'gpgv 没有输出已验证的 Release 正文' t_empty_release
 [[ ! -e "$work/empty-release/boot/404-reinstall.tmp" ]] || fail 'empty Release failure did not clean up'
 
-# Hostname mismatches and a wrong password tail only ask again; when the terminal then goes away
-# (EOF, as after Ctrl+C) nothing has been installed, downloaded or written under /boot.
-t_hostname_mismatch() {
-  use_paths "$work/mismatch"
+# Declining either question exits the whole flow before any install, download or boot changes.
+t_confirm_cancel() {
+  local name=$1
+  shift
+  use_paths "$work/$name"
   use_host
   install_download_fakes
   REINSTALL_NEED_GPGV=true
   reinstall_generate_password() { :; }
-  REPLY_I=0
-  read_tty() {
-    REPLY_I=$((REPLY_I + 1))
-    case "$REPLY_I" in
-      1) printf -v "$2" '%s' 'not-this-host' ;;
-      2) printf -v "$2" '%s' 'vps-test' ;;
-      3) printf -v "$2" '%s' '0000' ;;
-      *) die '读取交互输入失败。' ;;
-    esac
-  }
-  apt_get() { fail 'apt_get ran before the confirmation finished'; }
+  REPLIES=('' "$@")
+  paste_fakes
+  apt_get() { fail 'apt_get ran before both confirmations'; }
   run_reinstall
+  fail 'run_reinstall returned after declining'
 }
-rm -f "$fix/curl.log"
-expect_die 'confirmation interrupted after mismatches changes nothing' '读取交互输入失败。' t_hostname_mismatch
-grep -Fq '与主机名 vps-test 不一致（区分大小写）' "$work/last.out" || fail 'mismatch warning'
-grep -Fq '与密码最后 4 位不一致' "$work/last.out" || fail 'password tail warning'
-if grep -Fq '已取消，未做任何修改' "$work/last.out"; then fail 'old cancel message'; fi
-[[ ! -e "$fix/curl.log" ]] || fail 'download started before the confirmation finished'
-[[ "$(cd "$work/mismatch/boot" && find . -mindepth 1 | sort | tr '\n' ' ')" == './grub ' ]] || fail "mismatch changed /boot: $(cd "$work/mismatch/boot" && find . -mindepth 1)"
+for question in disk password; do
+  rm -f "$fix/curl.log"
+  if [[ "$question" == disk ]]; then
+    expect_ok 'first confirmation: no exits 0' t_confirm_cancel cancel-disk n
+    [[ "$(prompt_count "$pass_prompt")" == 0 ]] || fail 'first decline asked the second question'
+    if grep -Fq '请现在保存 root 密码' "$work/last.out"; then fail 'first decline showed the password box'; fi
+  else
+    expect_ok 'second confirmation: no exits 0' t_confirm_cancel cancel-password y n
+    [[ "$(prompt_count "$pass_prompt")" == 1 ]] || fail 'second decline did not ask the second question'
+    grep -Fq '请现在保存 root 密码' "$work/last.out" || fail 'second decline did not show the password box'
+  fi
+  [[ "$(prompt_count "$disk_prompt")" == 1 ]] || fail "$question: wrong disk prompt"
+  grep -Fxq '[INFO] 已取消，未做任何修改' "$work/last.out" || fail "$question: cancellation message"
+  [[ ! -e "$fix/curl.log" ]] || fail "$question: downloaded before both confirmations"
+  [[ "$(find "$work/cancel-$question/boot" -mindepth 1 -printf '%P\n')" == 'grub' ]] ||
+    fail "$question: changed /boot after declining"
+done
 
 # GRUB mocks for the paths that write the one-shot entry.
 grub_write_mocks() {
@@ -2273,14 +2319,14 @@ t_no_reboot() {
   printf '# user entry\n' >"$REINSTALL_CUSTOM_CFG"
   printf 'saved_entry=0\n' >"$FAKE_GRUBENV"
   REINSTALL_TEST_MODE='no-reboot'
-  # no-reboot asks for the hostname and the password's last 4 characters as well.
+  # no-reboot still asks both confirmation questions.
   reinstall_generate_password() { :; }
-  REPLIES=('vps-test' '2345')
+  REPLIES=('' y y)
   paste_fakes
   reboot() { fail 'no-reboot mode rebooted'; }
   sleep() { fail 'no-reboot mode counted down'; }
   run_reinstall
-  [[ "$(cat "$work/paste.prompts")" == "$hostname_prompt"$'\n'"$pass_prompt" ]] || fail "no-reboot prompts: $(cat "$work/paste.prompts")"
+  [[ "$(cat "$work/paste.prompts")" == "$unknown_keys_prompt"$'\n'"$disk_prompt"$'\n'"$pass_prompt" ]] || fail "no-reboot prompts: $(cat "$work/paste.prompts")"
   # The password itself is written nowhere (the preseed only carries its hash).
   if grep -rqF -- "$REINSTALL_ROOT_PASS" "$work/noreboot"; then fail 'root password written to a file'; fi
   gzip -dc "$REINSTALL_BOOT_DIR/initrd.gz" >"$work/noreboot-initrd"
