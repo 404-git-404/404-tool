@@ -141,6 +141,9 @@ for scenario in port22 default custom-port preserve reuse missing-keygen existin
     swap_total_mib() { if [[ "$scenario" == existing-swap ]]; then echo 1024; else echo 0; fi; }
     execute() { [[ "$CONFIG_CONFIRMED" == true ]] || fail "early mutation $1"; echo "execute $1" >>"$trace"; }
     remove_qemu_guest_agent() { fail "initialization removed QGA"; }
+    if [[ "$scenario" == custom-base || "$scenario" == base ]]; then
+      log() { printf 'log %s\n' "$*" >>"$trace"; }
+    fi
     configure_security_updates() { execute security-updates; }
     record_trusted_keys() { execute trusted-keys; }
     check_boot_services() { execute boot-check; }
@@ -206,7 +209,12 @@ for scenario in port22 default custom-port preserve reuse missing-keygen existin
       esac ;;
   esac
   if [[ "$scenario" == custom-base || "$scenario" == base ]]; then
-    if grep -Eq '^execute (ssh|ufw|printk|key|network|smartdns|singbox|cleanup|start-timers|legacy-state)$' "$trace"; then fail 'base-only changed components'; fi
+    if grep -Eq '^execute (ssh|ufw|printk|key|network|smartdns|singbox|cleanup|legacy-state)$' "$trace"; then fail 'base-only changed components'; fi
+    [[ "$(grep -Fxc 'execute start-timers' "$trace")" == 1 ]] || fail "$scenario must start timers exactly once"
+    [[ "$(tail -n 3 "$trace")" == $'execute security-updates\nexecute start-timers\nlog 已按 --base-only 完成系统更新与基础工具安装。' ]] ||
+      fail "$scenario expected security updates, timer start and completion log in order"
+    printf 'PASS: %s timer start order\n' "$scenario"
+    tail -n 3 "$trace"
   fi
   case "$scenario" in
     base|custom-base|multi-cancel|ipv6-guard|cancel) ;;

@@ -8230,6 +8230,7 @@ main() {
   update_system_and_tools
   configure_security_updates
   if [[ "$BASE_ONLY" == true ]]; then
+    start_security_update_timers
     log '已按 --base-only 完成系统更新与基础工具安装。'
     return 0
   fi
