@@ -89,6 +89,10 @@ SWAP_CONFIRMED_MIB=0
 SSH_LISTENERS_CONFIRMED=false
 SSH_CONFIRMED_LISTENERS=''
 REUSED_KEY_FINGERPRINTS=''
+DELETE_KEY_FINGERPRINTS=''
+SELECTED_KEYS_SHA256=''
+SELECTED_SESSION_KEY=''
+declare -a DELETE_KEY_LABELS=()
 SSH_KEYS_TX=false
 SSH_KEY_DIR_STATE=''
 BASE_ONLY=false
@@ -1442,12 +1446,123 @@ check_reused_key_permissions() {
   done
 }
 
+initial_key_label() {
+  local line=$1 comment='' key_type='未知' key_info
+  local key_info_pattern='^[0-9]+[[:blank:]]+[^[:blank:]]+[[:blank:]](.*)[[:blank:]]\(([^()]*)\)$'
+  if key_info=$(LC_ALL=C.UTF-8 ssh-keygen -l -f /dev/stdin < <(printf '%s\n' "$line") 2>/dev/null) &&
+     [[ "$key_info" =~ $key_info_pattern ]]; then
+    comment=${BASH_REMATCH[1]}
+    key_type=${BASH_REMATCH[2]}
+  fi
+  if [[ -z "$comment" || "$comment" == 'no comment' ]]; then comment='无注释'; fi
+  printf '%s（%s）' "$comment" "$key_type"
+}
+
+# Bash read drops NULs. Leave an empty placeholder for each such invalid line
+# so it cannot become a valid key and line numbers still match the original.
+initial_key_lines() {
+  sed '/\x00/s/.*//' -- "$1"
+}
+
+select_existing_keys() {
+  local fingerprints=$1 original session line fp i count marks prompt answer token number invalid
+  local session_number=0 loginable=false
+  local -a keys=() tokens=() removed=() kept=()
+  local -A labels=() options=() selected=()
+  original=$(sha256sum -- "$AUTHORIZED_KEYS")
+  session=$(audit_session_key) || session=''
+  if [[ ! "$session" =~ ^SHA256:[A-Za-z0-9+/]+$ ]]; then session=''; fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    fp=$(ssh_public_key_fingerprints <<<"$line") || continue
+    [[ -n "$fp" ]] || continue
+    if [[ -z "${labels[$fp]:-}" ]]; then
+      keys+=("$fp")
+      labels[$fp]=$(initial_key_label "$line")
+    fi
+    if [[ -n "$(reinstall_key_options "$line")" ]]; then
+      options[$fp]='（带限制选项）'
+    elif [[ "$fp" == "$session" ]] && reinstall_key_loginable "$line"; then
+      loginable=true
+    fi
+  done < <(initial_key_lines "$AUTHORIZED_KEYS")
+
+  count=${#keys[@]}
+  (( count > 0 )) || die '已确认复用的 SSH 公钥发生变化，请重新运行配置。'
+  ui_use_target out
+  ui_box_top "现有公钥（共 $count 把）"
+  for i in "${!keys[@]}"; do
+    fp=${keys[i]}
+    marks=${options[$fp]:-}
+    if [[ "$loginable" == true && "$fp" == "$session" ]]; then
+      session_number=$((i + 1))
+      marks+='（当前会话，不能删）'
+    fi
+    ui_box_line "[$((i + 1))] $fp ${labels[$fp]}$marks"
+  done
+  ui_box_bottom
+  if (( session_number )); then
+    prompt='回车 = 全部保留；输入编号 = 删掉这几把（空格分隔）；输入 n = 改为粘贴新公钥: '
+  else
+    log '无法确定当前会话使用的钥匙：不能删除公钥，只能全部保留或改为粘贴新公钥'
+    prompt='回车 = 全部保留；输入 n = 改为粘贴新公钥: '
+  fi
+  while true; do
+    read_tty "$prompt" answer
+    answer=${answer#"${answer%%[![:space:]]*}"}
+    answer=${answer%"${answer##*[![:space:]]}"}
+    case "$answer" in
+      '') check_reused_key_permissions
+          REUSE_PUBLIC_KEY=true
+          REUSED_KEY_FINGERPRINTS=$fingerprints
+          return 0 ;;
+      n|N) return 0 ;;
+    esac
+    if (( ! session_number )); then
+      warn '无法确定当前会话使用的钥匙，不能删除；回车 = 全部保留，输入 n = 改为粘贴新公钥。'
+      continue
+    fi
+    selected=()
+    invalid=false
+    IFS=' ' read -r -a tokens <<<"${answer//[[:space:]]/ }"
+    for token in "${tokens[@]}"; do
+      if [[ ! "$token" =~ ^[0-9]{1,4}$ ]]; then invalid=true; break; fi
+      number=$((10#$token))
+      if (( number < 1 || number > count )) || [[ -n "${selected[$number]:-}" ]]; then invalid=true; break; fi
+      selected[$number]=1
+    done
+    if [[ "$invalid" == true ]]; then
+      warn "请输入 1～$count 之间的编号，用空格分隔、不要重复；直接回车 = 全部保留；输入 n = 改为粘贴新公钥。"
+    elif [[ -n "${selected[$session_number]:-}" ]]; then
+      warn "第 $session_number 把是当前会话使用的钥匙，不能删。"
+    else
+      break
+    fi
+  done
+  check_reused_key_permissions
+  for i in "${!keys[@]}"; do
+    fp=${keys[i]}
+    if [[ -n "${selected[$((i + 1))]:-}" ]]; then
+      removed+=("$fp")
+      DELETE_KEY_LABELS+=("$fp ${labels[$fp]}")
+    else
+      kept+=("$fp")
+    fi
+  done
+  REUSE_PUBLIC_KEY=true
+  SELECTED_KEYS_SHA256=$original
+  SELECTED_SESSION_KEY=$session
+  DELETE_KEY_FINGERPRINTS=$(printf '%s\n' "${removed[@]}")
+  REUSED_KEY_FINGERPRINTS=$(printf '%s\n' "${kept[@]}" | sort -u)
+  log "将删除 ${#removed[@]} 把公钥，保留 ${#kept[@]} 把（最后确认后执行）"
+}
+
 collect_public_key() {
   CURRENT_STEP='验证 SSH 公钥'
   local fingerprints='' candidate=''
-  local -a keys=()
   command -v ssh-keygen >/dev/null || die '缺少 ssh-keygen，无法验证 SSH 公钥。'
   REUSE_PUBLIC_KEY=false
+  DELETE_KEY_FINGERPRINTS='' SELECTED_KEYS_SHA256='' SELECTED_SESSION_KEY=''
+  DELETE_KEY_LABELS=()
   PUBLIC_KEY=''
   check_authorized_keys_path
   if [[ -n "$PUBKEY_FILE" ]]; then
@@ -1462,14 +1577,8 @@ collect_public_key() {
         fingerprints=$(ssh_public_key_fingerprints "$AUTHORIZED_KEYS" || true)
       fi
       if [[ -n "$fingerprints" ]]; then
-        mapfile -t keys <<<"$fingerprints"
-        printf '检测到 %s 个有效 SSH 公钥\n%s\n' "${#keys[@]}" "$fingerprints"
-        if ask_yes_no '是否复用已有公钥？' true; then
-          check_reused_key_permissions
-          REUSE_PUBLIC_KEY=true
-          REUSED_KEY_FINGERPRINTS=$fingerprints
-          return 0
-        fi
+        select_existing_keys "$fingerprints"
+        if [[ "$REUSE_PUBLIC_KEY" == true ]]; then return 0; fi
       else
         log '未检测到有效 SSH 公钥。'
       fi
@@ -1486,11 +1595,53 @@ collect_public_key() {
   PUBLIC_KEY=${candidate%$'\r'}
 }
 
+install_selected_keys() {
+  local line fp after session n=0 stage="$TMP_DIR/authorized-keys.new"
+  local tmp="${AUTHORIZED_KEYS%/*}/.authorized_keys.404-tool.tmp"
+  [[ "$(sha256sum -- "$AUTHORIZED_KEYS")" == "$SELECTED_KEYS_SHA256" ]] ||
+    die '已确认复用的 SSH 公钥发生变化，请重新运行配置。'
+  if ! session=$(audit_session_key) || [[ "$session" != "$SELECTED_SESSION_KEY" ]]; then
+    die '当前 SSH 会话发生变化，请重新运行配置。'
+  fi
+  install -d -m 0700 "$BACKUP_DIR/ssh"
+  cp -a -- "$AUTHORIZED_KEYS" "$BACKUP_DIR/ssh/authorized_keys"
+  SSH_KEY_DIR_STATE=$(stat -c '%u:%g %a' -- "${AUTHORIZED_KEYS%/*}")
+  SSH_KEYS_TX=true
+
+  # Delete by line number from the original bytes, including a final unterminated line.
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    n=$((n + 1))
+    fp=$(ssh_public_key_fingerprints <<<"$line") || continue
+    if [[ -n "$fp" ]] && grep -Fxq "$fp" <<<"$DELETE_KEY_FINGERPRINTS"; then
+      printf '%sd\n' "$n"
+    fi
+  done < <(initial_key_lines "$BACKUP_DIR/ssh/authorized_keys") >"$TMP_DIR/authorized-keys.delete"
+  sed -b -f "$TMP_DIR/authorized-keys.delete" -- "$BACKUP_DIR/ssh/authorized_keys" >"$stage"
+  if ! after=$(ssh_public_key_fingerprints "$stage" | sort -u) ||
+     [[ "$after" != "$REUSED_KEY_FINGERPRINTS" ]] || ! grep -Fxq "$session" <<<"$after"; then
+    die '删除后的公钥校验失败，未修改 authorized_keys。'
+  fi
+  if ! make_mutable "$AUTHORIZED_KEYS" ||
+     ! install -o root -g root -m 0600 -T -- "$stage" "$tmp" ||
+     ! mv -fT -- "$tmp" "$AUTHORIZED_KEYS"; then
+    die '替换 authorized_keys 失败。'
+  fi
+  if ! after=$(ssh_public_key_fingerprints "$AUTHORIZED_KEYS" | sort -u) ||
+     [[ "$after" != "$REUSED_KEY_FINGERPRINTS" ]]; then
+    die '替换后的公钥校验失败。'
+  fi
+  log "已删除 ${#DELETE_KEY_LABELS[@]} 把公钥：${DELETE_KEY_FINGERPRINTS//$'\n'/ }；保留 $(wc -l <<<"$after") 把"
+}
+
 install_authorized_key() {
   CURRENT_STEP='安装 SSH 公钥'
   if [[ "$REUSE_PUBLIC_KEY" == true ]]; then
     check_authorized_keys_path
     check_reused_key_permissions
+    if [[ -n "$DELETE_KEY_FINGERPRINTS" ]]; then
+      install_selected_keys
+      return 0
+    fi
     [[ -n "$REUSED_KEY_FINGERPRINTS" && "$(ssh_public_key_fingerprints "$AUTHORIZED_KEYS")" == "$REUSED_KEY_FINGERPRINTS" ]] ||
       die '已确认复用的 SSH 公钥发生变化，请重新运行配置。'
     return 0
@@ -4177,10 +4328,15 @@ trusted_keys_state_path() {
 }
 
 record_trusted_keys() {
-  local fingerprints state
+  local fingerprints
   if [[ "$REUSE_PUBLIC_KEY" == true ]]; then fingerprints=$REUSED_KEY_FINGERPRINTS
   else fingerprints=$(ssh_public_key_fingerprints <<<"$PUBLIC_KEY"); fi
   [[ -n "$fingerprints" ]] || die '没有已确认的公钥指纹。'
+  write_trusted_keys "$AUTHORIZED_KEYS" "$fingerprints"
+}
+
+write_trusted_keys() {
+  local file=$1 fingerprints=$2 session=${3:-} state fp
   reject_symlink "${TRUSTED_KEYS_STATE%/*}"
   reject_symlink "$TRUSTED_KEYS_STATE"
   hardening_backup "$TRUSTED_KEYS_STATE"
@@ -4190,11 +4346,23 @@ record_trusted_keys() {
     hardening_backup "$LEGACY_TRUSTED_KEYS_STATE"
   fi
   install -d -o root -g root -m 0700 "${TRUSTED_KEYS_STATE%/*}"
-  # Replace this account's record only; keep decisions for other accounts.
-  { if [[ -f "$state" ]]; then awk -F '\t' -v p="$AUTHORIZED_KEYS" '$1 != p' "$state"; fi
-    while IFS= read -r fp; do printf '%s\t%s\n' "$AUTHORIZED_KEYS" "$fp"; done <<<"$fingerprints"
-  } >"$TMP_DIR/trusted-keys"
-  install -o root -g root -m 0600 "$TMP_DIR/trusted-keys" "$TRUSTED_KEYS_STATE"
+  if [[ ! -f "$state" ]]; then state=/dev/null; fi
+  if [[ -n "$session" ]]; then
+    # Hardening appends one decision. Seed the session only on the first decision.
+    awk -F '\t' -v p="$file" -v session="$session" -v fp="$fingerprints" '
+      { print }
+      $1 == p { recorded=1; if ($2 == fp) known=1 }
+      END {
+        if (!recorded && session != fp) print p "\t" session
+        if (!known) print p "\t" fp
+      }' "$state" >"$TMP_DIR/trusted-keys" || die '公钥指纹记录生成失败。'
+  else
+    # Initialization replaces this account's record only.
+    { awk -F '\t' -v p="$file" '$1 != p' "$state"
+      while IFS= read -r fp; do printf '%s\t%s\n' "$file" "$fp"; done <<<"$fingerprints"
+    } >"$TMP_DIR/trusted-keys"
+  fi
+  install -o root -g root -m 0600 "$TMP_DIR/trusted-keys" "$TRUSTED_KEYS_STATE" || die '公钥指纹记录写入失败。'
   cmp -s "$TMP_DIR/trusted-keys" "$TRUSTED_KEYS_STATE" || die '公钥指纹记录验证失败。'
   if [[ -f "$LEGACY_TRUSTED_KEYS_STATE" ]]; then
     rm -- "$LEGACY_TRUSTED_KEYS_STATE"
@@ -5010,6 +5178,21 @@ print_security_audit() {
   ui_box_bottom
 }
 
+hardening_trust_key() {
+  local file=$1 fp=$2 session fingerprints
+  if ! session=$(audit_session_key) || [[ "$session" != "$AUDIT_SESSION_KEY" ]]; then
+    warn '当前会话发生变化，跳过。'
+    return 0
+  fi
+  if ! fingerprints=$(ssh_public_key_fingerprints "$file") || ! grep -Fxq "$fp" <<<"$fingerprints"; then
+    warn '这把公钥已不在文件里，跳过。'
+    return 0
+  fi
+  write_trusted_keys "$file" "$fp" "$session"
+  log "已标记为你的钥匙，以后体检不再列出：$fp"
+  HARDENING_ACTIONS+=("已把 $file 中的 $fp 标记为你的钥匙；恢复：从 $TRUSTED_KEYS_STATE 删掉这一行")
+}
+
 hardening_delete_key() {
   HARDENING_KEY_DELETED=false
   local file=$1 remove=$2 session before after line fp stage="$TMP_DIR/authorized-keys" original count
@@ -5187,7 +5370,7 @@ declare -a HARDENING_ACTIONS=()
 # Show the risk notice before the first cloud-init or Guest Agent question.
 # Prepare the backup directory before any action and remove it if no action runs.
 run_security_hardening() {
-  local row level type target detail fp ownership key_label key_count actionable=0 risk_shown=false
+  local row level type target detail fp ownership key_label key_count answer actionable=0 risk_shown=false
   HARDENING_ACTIONS=()
   collect_security_audit
   print_security_audit full
@@ -5218,11 +5401,21 @@ run_security_hardening() {
         # The free-form comment can itself contain the field separator.
         key_label=${key_label#*；}
         key_label=${key_label%；*}
-        key_count=${key_label##*；}
         key_label=${key_label%；*}
+        key_count="共 $(ssh_public_key_fingerprints "$target" | sort -u | wc -l) 把"
         printf '\n%s：%s；%s\n' "$target" "$ownership" "$key_count"
         if [[ -z "$AUDIT_SESSION_KEY" || "$fp" == "$AUDIT_SESSION_KEY" ]]; then log '当前会话的钥匙或会话无法确定，禁止删除。'; continue; fi
-        ask_yes_no "删除这把公钥？$fp $key_label" false || continue
+        while true; do
+          read_tty "这把公钥 $fp $key_label：d = 删除，m = 标记为我的钥匙（以后体检不再列出），直接回车 = 跳过: " answer warn
+          answer=${answer#"${answer%%[![:space:]]*}"}
+          answer=${answer%"${answer##*[![:space:]]}"}
+          case "${answer,,}" in
+            '') log '已跳过，下次体检仍会列出。'; continue 2 ;;
+            d) break ;;
+            m) hardening_trust_key "$target" "$fp"; continue 2 ;;
+            *) printf '请输入 d 或 m，或直接回车跳过（Ctrl+C 退出）\n' >/dev/tty ;;
+          esac
+        done
         HARDENING_KEY_DELETED=false
         hardening_delete_key "$target" "$fp"
         if [[ "$HARDENING_KEY_DELETED" == true ]]; then
@@ -5796,7 +5989,13 @@ print_initialization_summary() {
   ui_box_top '本次执行配置'
   ui_box_line "模式：${INSTALL_MODE}；仅基础工具：${BASE_ONLY}"
   ui_box_line "SSH：${ssh}"
-  ui_box_line "公钥：${key}"
+  if [[ -n "$DELETE_KEY_FINGERPRINTS" ]]; then
+    local label
+    ui_box_line "公钥：复用已有公钥，删除 ${#DELETE_KEY_LABELS[@]} 把（确认后执行）"
+    for label in "${DELETE_KEY_LABELS[@]}"; do ui_box_line "  删除：$label"; done
+  else
+    ui_box_line "公钥：${key}"
+  fi
   ui_box_line "网络：${network}"
   ui_box_line "full-upgrade：${DO_FULL_UPGRADE}；Swap：${SWAP_CONFIRMED_MIB}MiB（0 表示不创建）"
   ui_box_line "自动安全更新：${AUTO_SECURITY}"

@@ -383,6 +383,45 @@ check_trusted_keys_migration() {
     fail 'migration did not remove only the legacy file from the nonempty directory'
 }
 check_trusted_keys_migration
+check_marked_keys() {
+  local BACKUP_DIR="$work/mark-backup" AUDIT_SESSION_KEY=$current_fp session_key other_account
+  local -a AUDIT_FINDINGS=() HARDENING_ACTIONS=()
+  printf '%s\n%s\n%s\n' "$current" "$other" "$last" >"$file"
+  other_account="$root/home/person/.ssh/authorized_keys"
+  printf '%s\t%s\n' "$other_account" "$last_fp" >"$TRUSTED_KEYS_STATE"
+  cp "$TRUSTED_KEYS_STATE" "$work/unrelated"
+  session_key=$last_fp
+  hardening_trust_key "$file" "$other_fp" 2>"$work/session-changed"
+  grep -Fq '当前会话发生变化，跳过。' "$work/session-changed"
+  session_key=$current_fp
+  hardening_trust_key "$other_account" "$last_fp" 2>"$work/key-gone"
+  grep -Fq '这把公钥已不在文件里，跳过。' "$work/key-gone"
+  cmp "$work/unrelated" "$TRUSTED_KEYS_STATE"
+  [[ ! -e "$BACKUP_DIR" && ${#HARDENING_ACTIONS[@]} == 0 ]]
+  hardening_trust_key "$file" "$other_fp"
+  cmp "$work/unrelated" "$BACKUP_DIR/files$TRUSTED_KEYS_STATE"
+  { cat "$work/unrelated"; printf '%s\t%s\n' "$file" "$current_fp" "$file" "$other_fp"; } >"$work/expected-state"
+  cmp "$work/expected-state" "$TRUSTED_KEYS_STATE"
+  [[ $(stat -c '%u:%g %a' "$TRUSTED_KEYS_STATE") == '0:0 600' ]]
+  AUDIT_FINDINGS=()
+  audit_keys
+  if grep -Fq "$file"$'\t'"$other_fp" <<<"${AUDIT_FINDINGS[*]}"; then fail 'marked key reported again'; fi
+  grep -Fq "$file"$'\t'"$last_fp" <<<"${AUDIT_FINDINGS[*]}"
+
+  # A pre-existing record does not implicitly trust a different session key.
+  printf '%s\t%s\n' "$file" "$other_fp" >"$TRUSTED_KEYS_STATE"
+  hardening_trust_key "$file" "$last_fp"
+  hardening_trust_key "$file" "$last_fp"
+  diff -u <(printf '%s\t%s\n' "$file" "$other_fp" "$file" "$last_fp") "$TRUSTED_KEYS_STATE"
+  mkdir -p "${LEGACY_TRUSTED_KEYS_STATE%/*}"
+  mv "$work/unrelated" "$LEGACY_TRUSTED_KEYS_STATE"
+  rm -- "$TRUSTED_KEYS_STATE"
+  hardening_trust_key "$file" "$other_fp"
+  [[ ! -e "$LEGACY_TRUSTED_KEYS_STATE" ]]
+  cmp "$work/expected-state" "$TRUSTED_KEYS_STATE"
+  diff -u <(printf '%s\t%s\n' "$other_account" "$last_fp") "$BACKUP_DIR/files$LEGACY_TRUSTED_KEYS_STATE"
+}
+check_marked_keys
 cp "$work/keys-after-delete" "$file"
 cp "$work/state-before-migration" "$TRUSTED_KEYS_STATE"
 
@@ -1109,36 +1148,66 @@ await_text() { local i; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19
   [[ ! -e "$BACKUP_ROOT" ]] || fail 'backup root created without actions'
   grep -Fq '没有 A 级建议项' "$work/flow-none"
 )
-for reply in n y; do
+for reply in skip d m count; do
   (
     rm -f "$TRUSTED_KEYS_STATE"
     printf '%s\n%s\n' "$current" "$other" >"$file"
     chmod 600 "$file"
+    if [[ "$reply" == count ]]; then printf '%s\n' "$last" >>"$file"; fi
     cp "$file" "$work/key-before"
     session_key=$current_fp
-    expected_question="删除这把公钥？$other_fp $other_comment（ED25519） [y/n] "
+    choices='d = 删除，m = 标记为我的钥匙（以后体检不再列出），直接回车 = 跳过: '
+    expected_question="这把公钥 $other_fp $other_comment（ED25519）：$choices"
+    invalid='请输入 d 或 m，或直接回车跳过（Ctrl+C 退出）'
     replies=0
     : >"$work/tty"
-    # shellcheck disable=SC2317 # Called by the real ask_yes_no.
+    C_TTY_BOLD=$'\033[1m' C_TTY_YELLOW=$'\033[33m' C_TTY_RESET=$'\033[0m'
+    eval "render_$(declare -f read_tty)"
+    # shellcheck disable=SC2317
     read_tty() {
-      [[ "$1" == "$expected_question" ]] || fail "unexpected question: $1"
-      if (( replies )); then cat "$work/tty"; fi
-      printf '%s\n' "$1"
+      if [[ "$reply:$replies" == d:1 ]]; then grep -Fxq "$invalid" "$work/tty"; fi
+      render_read_tty "$@"
+    }
+    # Keep the real read_tty renderer. Supply only the answer at the read builtin.
+    # shellcheck disable=SC2317
+    read() {
+      if [[ "${FUNCNAME[1]:-}" != render_read_tty ]]; then builtin read -r "$@"; return; fi
+      local question=$expected_question
       replies=$((replies + 1))
-      if [[ "$reply" == y && "$replies" == 1 ]]; then printf -v "$2" ''; else printf -v "$2" '%s' "$reply"; fi
+      if [[ "$reply:$replies" == count:2 ]]; then question="这把公钥 $last_fp last（ED25519）：$choices"; fi
+      [[ $(<"$work/tty") == "${C_TTY_BOLD}${C_TTY_YELLOW}${question}${C_TTY_RESET}" ]] || fail "unexpected prompt: $(<"$work/tty")"
+      printf '%s\n' "$question"
+      case "$reply:$replies" in
+        skip:1|count:2) printf -v "$2" '' ;;
+        d:1) printf -v "$2" 'y' ;;
+        d:2|count:1) printf -v "$2" ' d ' ;;
+        m:1) printf -v "$2" $' \tM ' ;;
+        *) fail 'extra key prompt' ;;
+      esac
     }
     output="$work/key-flow-$reply"
     run_security_hardening >"$output"
     grep -Fxq "$file：没有归属记录，请选择保留哪些；共 2 把" "$output"
     if grep -Eq '已了解上述风险|保留 .*？|确认删除|关闭 cloud-init 和 Guest Agent 后' "$output"; then fail 'unexpected notice or confirmation'; fi
-    if [[ "$reply" == n ]]; then
-      [[ $(grep -Fxc "$expected_question" "$output") == 1 && ! -s "$work/tty" ]] || fail 'expected one confirmation'
+    if [[ "$reply" == skip ]]; then
+      [[ "$replies" == 1 ]] || fail 'expected one prompt'
+      grep -Fq '已跳过，下次体检仍会列出。' "$output"
       cmp "$file" "$work/key-before"
       [[ -z "$BACKUP_DIR" && -z $(find "$BACKUP_ROOT" -mindepth 1 -print -quit) ]] || fail 'unused backup directory kept'
+    elif [[ "$reply" == m ]]; then
+      cmp "$file" "$work/key-before"
+      grep -Fx "$expected_question" "$output"
+      grep -F "已标记为你的钥匙，以后体检不再列出：$other_fp" "$output"
+      grep -Fq "已把 $file 中的 $other_fp 标记为你的钥匙；恢复：从 $TRUSTED_KEYS_STATE 删掉这一行" "$BACKUP_DIR/actions.txt"
+      diff -u <(printf '%s\t%s\n' "$file" "$current_fp" "$file" "$other_fp") "$TRUSTED_KEYS_STATE"
+      [[ ${#AUDIT_FINDINGS[@]} == 0 ]] || fail 'key reported after marking'
+    elif [[ "$reply" == count ]]; then
+      diff -u <(printf '%s：没有归属记录，请选择保留哪些；共 %s 把\n' "$file" 3 "$file" 2) \
+        <(grep -F "$file：没有归属记录，请选择保留哪些；共 " "$output")
+      grep -F "$file：没有归属记录，请选择保留哪些；共 " "$output"
+      diff -u <(printf '%s\n' "$current" "$last") "$file"
     else
-      diff -u <(printf '%s\n' "$expected_question" '请输入 y 确认，或 n 跳过/取消（Ctrl+C 退出）' "$expected_question") \
-        <(grep -Fx -e "$expected_question" -e '请输入 y 确认，或 n 跳过/取消（Ctrl+C 退出）' "$output")
-      grep -Fx -e "$expected_question" -e '请输入 y 确认，或 n 跳过/取消（Ctrl+C 退出）' "$output"
+      [[ "$replies" == 2 ]] || fail 'invalid input did not prompt again'
       [[ $(ssh_public_key_fingerprints "$file") == "$current_fp" ]] || fail 'confirmed key was not deleted'
       cmp "$BACKUP_DIR/files$file" "$work/key-before"
     fi
