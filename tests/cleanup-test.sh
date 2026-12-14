@@ -418,6 +418,7 @@ done
 (
   # shellcheck disable=SC1091
   source "$test_dir/cleanup-functions"
+  CLEANUP_RESULT=''
   CERT_SCAN_ROOT="$test_dir/ssl"
   CERT_REF_DIRS=("$test_dir/etc" "$test_dir/local" "$CERT_SCAN_ROOT")
   mkdir -p "${CERT_REF_DIRS[@]}" "$test_dir/ca"
