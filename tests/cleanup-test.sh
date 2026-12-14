@@ -9,6 +9,8 @@ test_dir=$(mktemp -d)
 trap 'rm -rf -- "$test_dir"' EXIT
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
+openssl version
+
 grub_cfg="$test_dir/grub.cfg"
 cat >"$grub_cfg" <<'GRUB'
 set default="${next_entry}"
@@ -318,10 +320,11 @@ done
       s|/dev/tty|\"\$fixture/tty\"|
       p
     }
-  " "$repo/debian-init.sh" >"$test_dir/atop-functions"
-  grep -Fq "local log_dir=\$fixture/atop" "$test_dir/atop-functions"
+  " "$repo/debian-init.sh" >"$test_dir/cleanup-functions"
+  grep -Fq "local log_dir=\$fixture/atop" "$test_dir/cleanup-functions"
   # shellcheck disable=SC1091
-  source "$test_dir/atop-functions"
+  source "$test_dir/cleanup-functions"
+  cleanup_certificates() { CLEANUP_RESULT=测试跳过; }
   trace="$test_dir/atop-trace"
   output="$test_dir/atop-output"
   VERSION_ID=13
@@ -374,6 +377,7 @@ done
     if [[ "$scenario" == no-tty ]]; then
       run_system_cleanup >"$output"
       grep -Fq 'atop：跳过（无交互终端）' "$output"
+      grep -Fq '证书：跳过（无交互终端）' "$output"
       [[ ! -s "$trace" ]]
       continue
     fi
@@ -408,6 +412,150 @@ done
     esac
     [[ -f "$fixture/atop/log" ]] || fail "atop log unexpectedly removed: $scenario"
   done
+)
+
+# Exercise certificate cleanup with temporary keys, real dates and both SAN and CN names.
+(
+  # shellcheck disable=SC1091
+  source "$test_dir/cleanup-functions"
+  CERT_SCAN_ROOT="$test_dir/ssl"
+  CERT_REF_DIRS=("$test_dir/etc" "$test_dir/local" "$CERT_SCAN_ROOT")
+  mkdir -p "${CERT_REF_DIRS[@]}" "$test_dir/ca"
+  cd "$test_dir/ca"
+  dpkg-query() {
+    [[ "$1 $2" == '-S --' ]] || fail "unexpected package lookup: $*"
+    [[ "$3" == "$CERT_SCAN_ROOT/managed" || "$3" == "$CERT_SCAN_ROOT/managed.pem" ]]
+  }
+  read_tty() {
+    printf '%s\n' "$1"
+    IFS= read -r "${2?}" || fail "unexpected prompt: $1"
+    if [[ "$1" == 删除这* && "$swap_target" == true ]]; then
+      mv "$a" "$test_dir/original"
+      ln -s "$test_dir/original" "$a"
+    fi
+  }
+  swap_target=false
+  cert_out="$test_dir/cert-output"
+  a="$CERT_SCAN_ROOT/a.example.com"
+  b="$CERT_SCAN_ROOT/b.example.com"
+  c="$CERT_SCAN_ROOT/c.example.com"
+  loose="$CERT_SCAN_ROOT/loose.pem"
+  PATH=/nonexistent cleanup_certificates
+  [[ "$CLEANUP_RESULT" == '跳过（缺少 openssl，无法读取证书）' ]]
+  cleanup_certificates
+  [[ "$CLEANUP_RESULT" == 没有找到证书 ]]
+
+  mkdir -p "$a" "$b" "$c/nested" "$CERT_SCAN_ROOT"/{empty,certs,private,managed}
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$a/privkey.pem"
+  openssl req -new -key "$a/privkey.pem" -subj /CN=a.example.com -out expired.csr
+  start=$(date -u -d '90 days ago' +%Y%m%d%H%M%SZ)
+  end=$(date -u -d '7 days ago' +%Y%m%d%H%M%SZ)
+  if grep -Fq -- '-not_after' <<<"$(openssl x509 -help 2>&1)"; then
+    openssl x509 -req -in expired.csr -signkey "$a/privkey.pem" -not_before "$start" -not_after "$end" -out "$a/fullchain.pem"
+  else
+    openssl req -new -x509 -key "$a/privkey.pem" -subj /CN=ca.example.com -days 365 -out ca.pem
+    touch index
+    echo 01 >serial
+    cat >ca.conf <<'CA'
+[ca]
+default_ca = fixture
+[fixture]
+certificate = ca.pem
+database = index
+new_certs_dir = .
+serial = serial
+default_md = sha256
+policy = names
+[names]
+commonName = supplied
+CA
+    openssl ca -batch -notext -config ca.conf -keyfile "$a/privkey.pem" -in expired.csr \
+      -startdate "$start" -enddate "$end" -out "$a/fullchain.pem"
+  fi
+  openssl req -new -x509 -key "$a/privkey.pem" -days 20 -subj /CN=fallback.example.com \
+    -addext 'subjectAltName=DNS:b.example.com,DNS:other.example.com' -out "$b/fullchain.pem"
+  openssl req -new -x509 -key "$a/privkey.pem" -days 90 -subj /CN=c.example.com -out "$c/nested/early.pem"
+  openssl req -new -x509 -key "$a/privkey.pem" -days 365 -subj /CN=loose.example.com -out "$loose"
+  cp "$loose" "$c/late.pem"
+  cat "$loose" >>"$a/fullchain.pem"
+  openssl x509 -noout -enddate -in "$b/fullchain.pem"
+  openssl x509 -noout -ext subjectAltName -in "$b/fullchain.pem"
+  openssl x509 -noout -subject -nameopt RFC2253 -in "$b/fullchain.pem"
+
+  for dir in certs private managed; do cp "$loose" "$CERT_SCAN_ROOT/$dir/cert.pem"; done
+  cp "$loose" "$CERT_SCAN_ROOT/managed.pem"
+  cp "$loose" "$CERT_SCAN_ROOT/empty/oversized"
+  truncate -s 1048577 "$CERT_SCAN_ROOT/empty/oversized"
+  ln -s "$a" "$CERT_SCAN_ROOT/link"
+  ln -s "$loose" "$CERT_SCAN_ROOT/empty/link.pem"
+  printf 'ssl_certificate %s/fullchain.pem;\n' "$b" >"$test_dir/etc/web.conf"
+  printf '%s2/x\n' "$a" >"$test_dir/local/similar"
+  printf '%s/fullchain.pem\n' "$a" >"$a/self.conf"
+
+  UI_WIDTH=256
+  cleanup_certificates <<<'' >"$cert_out"
+  [[ "$CLEANUP_RESULT" == '未删除（共 4 项）' && -f "$a/privkey.pem" && -f "$loose" ]]
+  grep -Fq '证书（共 4 项）' "$cert_out"
+  grep -F " [1] $a  a.example.com  到期 " "$cert_out" | grep -F '已过期 7 天' >/dev/null
+  grep -F " [2] $b  b.example.com  到期 " "$cert_out" | grep -F "20 天后到期（仍被 $test_dir/etc/web.conf 引用，删除后相关服务会出问题）" >/dev/null
+  grep -F " [3] $c  c.example.com  到期 " "$cert_out" | grep -F '有效（含 2 张证书）' >/dev/null
+  grep -F " [4] $loose  loose.example.com  到期 " "$cert_out" | grep -F '有效' >/dev/null
+  [[ $(grep -c '仍被' "$cert_out") == 1 ]]
+  printf '"%s";\n' "$b" >"$test_dir/local/second.conf"
+  [[ "$(cleanup_certificate_references "$b")" == "（仍被 $test_dir/etc/web.conf 等 2 个引用，删除后相关服务会出问题）" ]]
+  unlink "$test_dir/local/second.conf"
+  if grep -Fq $'\033' "$cert_out"; then fail 'color escaped into redirected output'; fi
+  (
+    eval "fixture_$(declare -f ui_use_target)"
+    ui_set_palette C_TTY true
+    ui_use_target() { fixture_ui_use_target tty; }
+    cleanup_certificates <<<'' >"$cert_out"
+    grep -Fq $'\033[31m已过期 7 天\033[0m' "$cert_out"
+    grep -Fq $'\033[33m20 天后到期\033[0m' "$cert_out"
+  )
+  cleanup_certificates <<<$'0\n5\n1 1\nx\n2\nn' >"$cert_out" 2>&1
+  [[ $(grep -c '请输入 1～4 之间的编号' "$cert_out") == 4 ]]
+  [[ "$CLEANUP_RESULT" == 用户跳过 && -f "$b/fullchain.pem" ]]
+  swap_target=true
+  cleanup_certificates <<<$'1\ny' >"$cert_out" 2>&1
+  [[ "$CLEANUP_RESULT" == '已删除 0 项，跳过 1 项' && -L "$a" && -f "$a/privkey.pem" ]]
+  grep -Fq "$a 已变化，跳过。" "$cert_out"
+  unlink "$a"
+  mv "$test_dir/original" "$a"
+  swap_target=false
+
+  VERSION_ID=13
+  root_free_kib() { echo 2097152; }
+  df() { printf 'header\n/dev/test 4194304 2097152 2097152 50%% /\n'; }
+  swapon() { :; }
+  apt-get() { [[ "$1" == clean ]]; }
+  journalctl() { :; }
+  systemd-tmpfiles() { :; }
+  cleanup_orphan_packages() { CLEANUP_RESULT=测试跳过; }
+  cleanup_old_kernels() { CLEANUP_RESULT=测试跳过; }
+  cleanup_atop() { CLEANUP_RESULT=测试跳过; }
+  fixture="$test_dir/interactive"
+  mkdir "$fixture"
+  touch "$fixture/tty"
+  UI_WIDTH=72
+  run_system_cleanup <<<$'  1 4  \ny' >"$cert_out"
+  [[ ! -e "$a" && ! -e "$loose" && -f "$b/fullchain.pem" && -f "$c/late.pem" ]]
+  grep -Fq '删除这 2 项（目录连同里面的全部文件，无法恢复）？ [y/n]' "$cert_out"
+  grep -Fq '证书：已删除 2 项' "$cert_out"
+  sed -n '/证书（共 4 项）/,$p' "$cert_out"
+
+  CERT_SCAN_ROOT="$test_dir/broken"
+  mkdir "$CERT_SCAN_ROOT"
+  printf '%s\n' '-----BEGIN CERTIFICATE-----' invalid >"$CERT_SCAN_ROOT/broken.pem"
+  (
+    rm() { return 1; }
+    cleanup_certificates <<<$'1\ny' >"$cert_out" 2>&1
+    [[ "$CLEANUP_RESULT" == '已删除 0 项，失败 1 项' && -f "$CERT_SCAN_ROOT/broken.pem" ]]
+    grep -Fq "删除 $CERT_SCAN_ROOT/broken.pem 失败。" "$cert_out"
+  )
+  cleanup_certificates <<<$'1\ny' >"$cert_out"
+  grep -Fq '无法读取' "$cert_out"
+  [[ "$CLEANUP_RESULT" == '已删除 1 项' && ! -e "$CERT_SCAN_ROOT/broken.pem" ]]
 )
 
 sed "s|^readonly BACKUP_ROOT=.*|readonly BACKUP_ROOT='$test_dir/exit-backups'|" "$repo/debian-init.sh" >"$test_dir/exit-installer"
@@ -477,6 +625,7 @@ done
   cleanup_orphan_packages() { CLEANUP_RESULT='测试跳过'; }
   cleanup_old_kernels() { CLEANUP_RESULT='测试跳过'; }
   cleanup_atop() { CLEANUP_RESULT='测试跳过'; }
+  cleanup_certificates() { CLEANUP_RESULT='测试跳过'; }
   after_cleanup=1048577
   main --cleanup-only >"$test_dir/report"
   [[ "$(cat "$trace")" == $'apt\njournal\ntmpfiles' ]]

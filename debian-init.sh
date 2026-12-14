@@ -6525,6 +6525,189 @@ cleanup_atop() {
   CLEANUP_RESULT='已卸载'
 }
 
+CERT_SCAN_ROOT=/etc/ssl
+CERT_REF_DIRS=(/etc /usr/local/etc)
+
+# Inspect the first certificate in each PEM file, retaining the earliest expiry.
+cleanup_certificate_info() {
+  local path=$1 file end parsed epoch day earliest='' first='' san subject now days unreadable=false
+  local -n cert_info=$2
+  cert_info=(["count"]=0 ["domain"]=未知域名 ["date"]=未知 ["status"]=无法读取 ["color"]="$C_YELLOW")
+  while IFS= read -r -d '' file; do
+    grep -Fxq -e '-----BEGIN CERTIFICATE-----' -e $'-----BEGIN CERTIFICATE-----\r' "$file" || continue
+    (( ++cert_info["count"] ))
+    if ! end=$(openssl x509 -noout -enddate -in "$file" 2>/dev/null) ||
+       ! parsed=$(date -u -d "${end#notAfter=}" '+%s %F' 2>/dev/null); then
+      unreadable=true
+      continue
+    fi
+    IFS=' ' read -r epoch day <<<"$parsed"
+    if [[ -z "$earliest" ]] || (( epoch < earliest )); then
+      earliest=$epoch
+      first=$file
+      cert_info["date"]=$day
+    fi
+  done < <(find "$path" -xdev -type f -size -1048577c -print0)
+
+  (( cert_info["count"] > 0 )) || return 1
+  [[ -n "$first" ]] || return 0
+  san=$(openssl x509 -noout -ext subjectAltName -in "$first" 2>/dev/null) || san=''
+  if [[ "$san" =~ DNS:([^,[:space:]]+) ]]; then
+    cert_info["domain"]=${BASH_REMATCH[1]}
+  else
+    subject=$(openssl x509 -noout -subject -nameopt RFC2253 -in "$first" 2>/dev/null) || subject=''
+    if [[ "${subject#subject=}" =~ (^|[,+])CN=([^,+]+) ]]; then cert_info["domain"]=${BASH_REMATCH[2]}; fi
+  fi
+  [[ "$unreadable" == false ]] || return 0
+  now=$(date -u +%s)
+  if ! openssl x509 -noout -checkend 0 -in "$first" >/dev/null 2>&1; then
+    cert_info["status"]="已过期 $(( (now - earliest) / 86400 )) 天"
+    cert_info["color"]=$C_RED
+  elif ! openssl x509 -noout -checkend 2592000 -in "$first" >/dev/null 2>&1; then
+    days=$(( (earliest - now + 86399) / 86400 ))
+    cert_info["status"]="$days 天后到期"
+  else
+    cert_info["status"]=有效
+    cert_info["color"]=''
+  fi
+}
+
+cleanup_certificate_references() {
+  local path=$1 dir pattern ref first='' count=0
+  local -a dirs=()
+  for dir in "${CERT_REF_DIRS[@]}"; do
+    if [[ -d "$dir" && ! -L "$dir" ]]; then dirs+=("$dir"); fi
+  done
+  (( ${#dirs[@]} )) || return 0
+  # Escape the literal path before adding the allowed trailing delimiters.
+  # shellcheck disable=SC2001 # Each matched ERE metacharacter needs its own backslash.
+  pattern=$(sed 's/[][\\.^$*+?(){}|]/\\&/g' <<<"$path")
+  while IFS= read -r -d '' ref; do
+    [[ "$ref" != "$path" && "$ref" != "$path/"* ]] || continue
+    if (( ++count == 1 )); then first=$ref; fi
+  done < <(grep -rlsIZE -- "$pattern([/\"'[:space:];,]|$)" "${dirs[@]}" | sort -zu || true)
+  (( count )) || return 0
+  if (( count > 1 )); then
+    printf '（仍被 %s 等 %d 个引用，删除后相关服务会出问题）' "$first" "$count"
+  else
+    printf '（仍被 %s 引用，删除后相关服务会出问题）' "$first"
+  fi
+}
+
+# ui_box_line drops inline color on wrap. Split first and color just the status.
+cleanup_certificate_line() {
+  local prefix=$1 status=$2 suffix=$3 color=$4
+  local LC_ALL=C.UTF-8
+  local text="$prefix$status$suffix" segment rendered start=${#prefix} length=${#status} offset=0 left right
+  if [[ -z "$color" ]]; then ui_box_line "$text"; return; fi
+  ui_wrap_text "$text" "$(( UI_WIDTH - 4 ))"
+  for segment in "${UI_WRAP_SEGS[@]}"; do
+    if (( offset > 0 )); then offset=$((offset - 2)); fi
+    left=$((start - offset))
+    right=$((left + length))
+    rendered=$segment
+    if (( left < ${#segment} && right > 0 )); then
+      if (( left < 0 )); then left=0; fi
+      rendered="${segment:0:left}$color${segment:left:right-left}$C_RESET${segment:right}"
+    fi
+    ui_box_line "$segment" "$rendered"
+    offset=$((offset + ${#segment}))
+  done
+}
+
+cleanup_certificates() {
+  local path device identity kind count=0 prefix suffix answer i valid deleted=0 skipped=0 failures=0
+  local -A info=() items=() seen=()
+  local -a choices=()
+  CLEANUP_RESULT='跳过（缺少 openssl，无法读取证书）'
+  command -v openssl >/dev/null || return 0
+  CLEANUP_RESULT='没有找到证书'
+  [[ -d "$CERT_SCAN_ROOT" && ! -L "$CERT_SCAN_ROOT" ]] || return 0
+  device=$(stat -c %d -- "$CERT_SCAN_ROOT") || return 0
+  ui_use_target out
+  while IFS= read -r -d '' path; do
+    if [[ -d "$path" ]]; then
+      [[ "${path##*/}" != certs && "${path##*/}" != private ]] || continue
+      kind=dir
+    else
+      kind='file'
+    fi
+    # A direct child may itself be a mount point, even with find -xdev.
+    identity=$(stat -c '%d:%i' -- "$path") || continue
+    [[ ! -L "$path" && "${identity%%:*}" == "$device" ]] || continue
+    if dpkg-query -S -- "$path" >/dev/null 2>&1; then continue; fi
+    cleanup_certificate_info "$path" info || continue
+    (( ++count ))
+    items[$count,path]=$path
+    items[$count,kind]=$kind
+    items[$count,identity]=$identity
+    prefix="[$count] $path  ${info[domain]}  到期 ${info[date]}  "
+    suffix=''
+    if (( info[count] > 1 )); then suffix="（含 ${info[count]} 张证书）"; fi
+    suffix+=$(cleanup_certificate_references "$path")
+    items[$count,prefix]=$prefix
+    items[$count,status]=${info[status]}
+    items[$count,suffix]=$suffix
+    items[$count,color]=${info[color]}
+  done < <(find "$CERT_SCAN_ROOT" -xdev -mindepth 1 -maxdepth 1 \( -type d -o -type f \) -print0 | sort -z)
+  (( count )) || return 0
+
+  ui_box_top "证书（共 $count 项）"
+  for (( i=1; i<=count; i++ )); do
+    cleanup_certificate_line "${items[$i,prefix]}" "${items[$i,status]}" "${items[$i,suffix]}" "${items[$i,color]}"
+  done
+  ui_box_bottom
+  while true; do
+    read_tty '回车 = 都不动；输入编号 = 删除这几项（空格分隔）: ' answer
+    answer=${answer#"${answer%%[![:space:]]*}"}
+    answer=${answer%"${answer##*[![:space:]]}"}
+    IFS=$' \t' read -r -a choices <<<"$answer"
+    if (( ${#choices[@]} == 0 )); then
+      CLEANUP_RESULT="未删除（共 $count 项）"
+      return
+    fi
+    valid=true
+    seen=()
+    for i in "${choices[@]}"; do
+      if [[ ! "$i" =~ ^[1-9][0-9]*$ || ${#i} -gt ${#count} ]] || (( i > count )) || [[ -n "${seen[$i]:-}" ]]; then
+        valid=false
+        break
+      fi
+      seen[$i]=1
+    done
+    [[ "$valid" == true ]] && break
+    warn "请输入 1～$count 之间的编号，用空格分隔、不要重复；直接回车 = 都不动。"
+  done
+  for i in "${choices[@]}"; do
+    printf '%s%s%s\n' "${items[$i,prefix]}" "${items[$i,status]}" "${items[$i,suffix]}"
+  done
+  if ! ask_yes_no "删除这 ${#choices[@]} 项（目录连同里面的全部文件，无法恢复）？" false; then
+    CLEANUP_RESULT='用户跳过'
+    return
+  fi
+  for i in "${choices[@]}"; do
+    path=${items[$i,path]}
+    kind=${items[$i,kind]}
+    if [[ -L "$CERT_SCAN_ROOT" || -L "$path" || ( "$kind" == dir && ! -d "$path" ) || ( "$kind" == file && ! -f "$path" ) ]] ||
+       [[ "$(stat -c '%d:%i' -- "$path" 2>/dev/null)" != "${items[$i,identity]}" ]]; then
+      warn "$path 已变化，跳过。"
+      (( ++skipped ))
+      continue
+    fi
+    if { [[ "$kind" == dir ]] && rm -rf --one-file-system -- "$path"; } ||
+       { [[ "$kind" == file ]] && rm -f -- "$path"; }; then
+      log "已删除 $path"
+      (( ++deleted ))
+    else
+      warn "删除 $path 失败。"
+      (( ++failures ))
+    fi
+  done
+  CLEANUP_RESULT="已删除 $deleted 项"
+  if (( skipped )); then CLEANUP_RESULT+="，跳过 $skipped 项"; fi
+  if (( failures )); then CLEANUP_RESULT+="，失败 $failures 项"; fi
+}
+
 run_safe_cleanup() {
   SAFE_CLEANUP_APT='跳过（缺少 apt-get）'
   SAFE_CLEANUP_JOURNAL='跳过（缺少 journalctl）'
@@ -6555,7 +6738,7 @@ run_safe_cleanup() {
 
 run_system_cleanup() {
   CURRENT_STEP='系统清理'
-  local before after total used orphans kernels atop gained swaps=''
+  local before after total used orphans kernels atop certs gained swaps=''
   local before_display after_display='' space_status enough_space=false
   local CLEANUP_RESULT
   before=$(root_free_kib) || die '无法读取清理前的根分区空间。'
@@ -6573,8 +6756,9 @@ run_system_cleanup() {
     cleanup_orphan_packages; orphans=$CLEANUP_RESULT
     cleanup_old_kernels; kernels=$CLEANUP_RESULT
     cleanup_atop; atop=$CLEANUP_RESULT
+    cleanup_certificates; certs=$CLEANUP_RESULT
   else
-    orphans='跳过（无交互终端）'; kernels=$orphans; atop=$orphans
+    orphans='跳过（无交互终端）'; kernels=$orphans; atop=$orphans; certs=$orphans
   fi
   if after=$(root_free_kib); then
     after_display=$(format_mib "$after")
@@ -6615,6 +6799,7 @@ run_system_cleanup() {
   ui_box_line "无用软件包：$orphans"
   ui_box_line "旧内核：$kernels"
   ui_box_line "atop：$atop"
+  ui_box_line "证书：$certs"
   ui_box_line 'Swap：未修改'
   ui_box_bottom
   if [[ -z "$after_display" ]]; then warn '无法读取清理后的根分区空间。'; fi
