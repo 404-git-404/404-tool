@@ -1154,6 +1154,7 @@ await_text() { local i; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19
 for reply in skip d m count; do
   (
     printf 'Testing key prompt: %s\n' "$reply"
+    UI_WIDTH=256
     rm -f "$TRUSTED_KEYS_STATE"
     printf '%s\n%s\n' "$current" "$other" >"$file"
     chmod 600 "$file"
@@ -1200,7 +1201,8 @@ for reply in skip d m count; do
       grep -F "已标记为你的钥匙，以后体检不再列出：$other_fp" "$output"
       grep -Fq "已把 $file 中的 $other_fp 标记为你的钥匙；恢复：从 $TRUSTED_KEYS_STATE 删掉这一行" "$BACKUP_DIR/actions.txt"
       diff -u <(printf '%s\t%s\n' "$file" "$current_fp" "$file" "$other_fp") "$TRUSTED_KEYS_STATE"
-      [[ ${#AUDIT_FINDINGS[@]} == 0 ]] || fail 'key reported after marking'
+      grep -Fq "$other_fp" "$BACKUP_DIR/audit-before.txt"
+      if grep -Fq "$other_fp" "$BACKUP_DIR/audit-after.txt"; then fail 'key reported after marking'; fi
     elif [[ "$reply" == count ]]; then
       diff -u <(printf '%s：没有归属记录，请选择保留哪些；共 %s 把\n' "$file" 3 "$file" 2) \
         <(grep -F "$file：没有归属记录，请选择保留哪些；共 " "$output")
