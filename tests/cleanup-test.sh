@@ -309,17 +309,17 @@ done
 
 # Redirect the terminal probe and log directory only in the two functions under test.
 (
-  sed -n '
+  sed -n "
     /^cleanup_atop() {$/,/^}$/ {
-      s|local log_dir=/var/log/atop|local log_dir="$fixture/atop"|
+      s|local log_dir=/var/log/atop|local log_dir=\$fixture/atop|
       p
     }
     /^run_system_cleanup() {$/,/^}$/ {
-      s|/dev/tty|"$fixture/tty"|
+      s|/dev/tty|\"\$fixture/tty\"|
       p
     }
-  ' "$repo/debian-init.sh" >"$test_dir/atop-functions"
-  grep -Fq "local log_dir=\"\$fixture/atop\"" "$test_dir/atop-functions"
+  " "$repo/debian-init.sh" >"$test_dir/atop-functions"
+  grep -Fq "local log_dir=\$fixture/atop" "$test_dir/atop-functions"
   # shellcheck disable=SC1091
   source "$test_dir/atop-functions"
   VERSION_ID=13
