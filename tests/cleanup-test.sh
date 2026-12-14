@@ -322,11 +322,14 @@ done
   grep -Fq "local log_dir=\$fixture/atop" "$test_dir/atop-functions"
   # shellcheck disable=SC1091
   source "$test_dir/atop-functions"
+  trace="$test_dir/atop-trace"
+  output="$test_dir/atop-output"
   VERSION_ID=13
   root_free_kib() { echo 2097152; }
   df() { printf 'header\n/dev/test 4194304 2097152 2097152 50%% /\n'; }
   swapon() { :; }
-  run_safe_cleanup() { SAFE_CLEANUP_APT=完成 SAFE_CLEANUP_JOURNAL=完成 SAFE_CLEANUP_TMPFILES=完成; }
+  journalctl() { :; }
+  systemd-tmpfiles() { :; }
   cleanup_orphan_packages() { CLEANUP_RESULT=测试跳过; }
   cleanup_old_kernels() { CLEANUP_RESULT=测试跳过; }
   systemctl() { [[ "$1 $2" == 'is-active atop.service' ]] || fail "unexpected systemctl call: $*"; echo failed; return 3; }
@@ -342,6 +345,7 @@ done
     esac
   }
   apt-get() {
+    if [[ "$1" == clean ]]; then return 0; fi
     [[ "$# $1 $2 $3 $4 $5 $6" == '6 -s -o APT::Get::AutomaticRemove=false remove -- atop' ]] || fail "unexpected APT call: $*"
     printf 'Remv atop [1]\n'
     if [[ "$scenario" == collateral || ( "$scenario" == plan && -s "$trace" ) ]]; then
@@ -363,8 +367,6 @@ done
     if [[ "$scenario" == no ]]; then printf -v "$2" n; else printf -v "$2" y; fi
   }
 
-  trace="$test_dir/atop-trace"
-  output="$test_dir/atop-output"
   for scenario in no-tty absent no collateral plan version failure yes symlink; do
     fixture="$test_dir/atop-$scenario"
     mkdir "$fixture"
