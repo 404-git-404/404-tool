@@ -423,6 +423,15 @@ check_marked_keys() {
   [[ ! -e "$LEGACY_TRUSTED_KEYS_STATE" ]]
   cmp "$work/expected-state" "$TRUSTED_KEYS_STATE"
   diff -u <(printf '%s\t%s\n' "$other_account" "$last_fp") "$BACKUP_DIR/files$LEGACY_TRUSTED_KEYS_STATE"
+
+  # Never seed a different account with a session key absent from its file.
+  : >"$TRUSTED_KEYS_STATE"
+  hardening_trust_key "$other_account" "$other_fp"
+  diff -u <(printf '%s\t%s\n' "$other_account" "$other_fp") "$TRUSTED_KEYS_STATE"
+  printf '%s\n' "$last" >>"$other_account"
+  hardening_trust_key "$other_account" "$last_fp"
+  diff -u <(printf '%s\t%s\n' "$other_account" "$other_fp" "$other_account" "$last_fp") "$TRUSTED_KEYS_STATE"
+  printf '%s\n' "$other" >"$other_account"
 }
 check_marked_keys
 cp "$work/keys-after-delete" "$file"
@@ -1217,6 +1226,46 @@ for reply in skip d m count; do
   rm -rf -- "$BACKUP_ROOT"
 done
 rm -- "$file"
+
+# Change the target after the real key audit but before the live count and d/m recheck.
+check_changed_key_target() (
+  local change=$1 choice=$2 expected output="$work/key-changed-$1-$2"
+  local AUDIT_SESSION_KEY=$current_fp session_key=$current_fp
+  local -a AUDIT_FINDINGS=()
+  printf '%s\n%s\n' "$current" "$other" >"$file"
+  collect_security_audit() {
+    AUDIT_FINDINGS=()
+    audit_keys
+    [[ ${#AUDIT_FINDINGS[@]} == 1 ]] || fail 'expected one key before target change'
+    case "$change" in
+      empty) : >"$file" ;;
+      removed) rm -- "$file" ;;
+      symlink)
+        mv "$file" "$output.original"
+        ln -s "$output.original" "$file"
+        # shellcheck disable=SC2317 # Called only if a path guard regresses.
+        ssh_public_key_fingerprints() { touch "$output.read"; return 1; } ;;
+    esac
+  }
+  # shellcheck disable=SC2317 # Called by run_security_hardening.
+  read_tty() { printf -v "$2" '%s' "$choice"; }
+  run_security_hardening >"$output" 2>&1
+  grep -Fxq "$file：没有归属记录，请选择保留哪些；共 0 把" "$output"
+  case "$change:$choice" in
+    empty:d) expected='无法完整解析公钥，跳过。' ;;
+    empty:m) expected='这把公钥已不在文件里，跳过。' ;;
+    *) expected='公钥路径不安全，跳过。' ;;
+  esac
+  grep -Fq "$expected" "$output"
+  grep -Fq '没有执行任何修改，已删除未使用的备份目录。' "$output"
+  [[ ! -e "$output.read" && ! -e "$TRUSTED_KEYS_STATE" && -z "$BACKUP_DIR" ]]
+  rm -f -- "$file"
+  rmdir -- "$BACKUP_ROOT"
+)
+for change in empty removed symlink; do
+  check_changed_key_target "$change" d
+  check_changed_key_target "$change" m
+done
 
 (
   # shellcheck disable=SC2317 # Called by run_security_hardening.

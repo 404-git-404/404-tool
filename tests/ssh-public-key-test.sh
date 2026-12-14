@@ -143,7 +143,7 @@ fp_d=$(ssh_public_key_fingerprints <<<"$limited")
 printf '%s\n# keep\r\n\ninvalid\0line\nfrom="10.0.0.1" %s' "$key" "$limited" >"$TEST_TMP/kept"
 printf '%s\n%s\n# keep\r\n%s\n\n%s\ninvalid\0line\nfrom="10.0.0.1" %s' \
   "$key" "$rsa" "${ecdsa% fixture}" "${rsa% fixture} duplicate" "$limited" >"$TEST_TMP/all"
-for scenario in keep delete unknown restricted invalid-session mixed; do
+for scenario in keep delete unknown restricted invalid-session dss mixed; do
   (
     UI_WIDTH=160
     prompt_index=0
@@ -156,8 +156,13 @@ for scenario in keep delete unknown restricted invalid-session mixed; do
       unknown) session_key=''; replies=('' 2 '') ;;
       restricted) session_key=$fp_d; replies=('' 2 '') ;;
       invalid-session) session_key="$fingerprint extra"; replies=('' 2 '') ;;
+      dss)
+        # Exercise the real loginability check even on OpenSSH builds without DSA.
+        # shellcheck disable=SC2317
+        reinstall_key_type() { printf '%s\n' ssh-dss; }
+        replies=('' 2 '') ;;
       mixed)
-        printf 'restrict %s\n%s\n%s\n' "$key" "$rsa" "$key" >"$AUTHORIZED_KEYS"
+        printf 'restrict %s\n%s tab\tcomment\n%s\n' "$key" "${rsa% fixture}" "$key" >"$AUTHORIZED_KEYS"
         replies=('' $' \t0002\t ') ;;
     esac
     cp "$AUTHORIZED_KEYS" "$TEST_TMP/before"
@@ -186,7 +191,12 @@ for scenario in keep delete unknown restricted invalid-session mixed; do
         cp "$TEST_TMP/all" "$AUTHORIZED_KEYS"
         expect_bash_failure '当前 SSH 会话发生变化' 'session_key=$fp_b; install_authorized_key'
         cmp "$TEST_TMP/all" "$AUTHORIZED_KEYS"
-        expect_bash_failure '后续步骤失败' 'install_authorized_key; die "后续步骤失败"'
+        key_tmp="$directory/.authorized_keys.404-tool.tmp"
+        expect_bash_failure '替换 authorized_keys 失败' 'mv() { [[ -f "$key_tmp" ]] || fail "missing stage"; return 1; }; install_authorized_key'
+        [[ ! -e "$key_tmp" ]] || fail 'temporary key file left after failed rename'
+        cmp "$TEST_TMP/all" "$AUTHORIZED_KEYS"
+        expect_bash_failure '后续步骤失败' 'install_authorized_key; touch "$key_tmp"; die "后续步骤失败"'
+        [[ ! -e "$key_tmp" ]] || fail 'temporary key file left after rollback'
         cmp "$TEST_TMP/all" "$AUTHORIZED_KEYS"
         grep -F -e '现有公钥' -e 'SHA256:' "$TEST_TMP/box"
         grep -Fx '回车 = 全部保留；输入编号 = 删掉这几把（空格分隔）；输入 n = 改为粘贴新公钥: ' "$TEST_TMP/prompts" | tail -1
@@ -197,6 +207,12 @@ for scenario in keep delete unknown restricted invalid-session mixed; do
         cmp "$TEST_TMP/kept" "$AUTHORIZED_KEYS" ;;
       mixed)
         grep -Fq "[1] $fingerprint fixture（ED25519）（带限制选项）（当前会话，不能删）" "$TEST_TMP/box"
+        grep -Fq "[2] $fp_b tab comment（RSA）" "$TEST_TMP/box"
+        grep -Fq "  删除：$fp_b tab comment（RSA）" "$TEST_TMP/summary"
+        if grep -Fq $'\t' "$TEST_TMP/box" "$TEST_TMP/summary"; then fail 'tab in displayed key comment'; fi
+        while IFS= read -r row; do
+          [[ $(ui_display_width "$row") == "$UI_WIDTH" ]] || fail "misaligned key row: $row"
+        done < <(grep -F 'SHA256:' "$TEST_TMP/box")
         [[ "$DELETE_KEY_FINGERPRINTS" == "$fp_b" ]] ;;
       *)
         if [[ "$scenario" != keep ]]; then
@@ -210,6 +226,41 @@ for scenario in keep delete unknown restricted invalid-session mixed; do
         install_authorized_key
         cmp "$TEST_TMP/before" "$AUTHORIZED_KEYS" ;;
     esac
+  )
+done
+
+for scenario in single-keep single-paste multi-paste; do
+  (
+    UI_WIDTH=120
+    prompt_index=0
+    : >"$TEST_TMP/prompts"
+    session_key=$fingerprint
+    printf '%s\n' "$key" >"$AUTHORIZED_KEYS"
+    if [[ "$scenario" == multi-paste ]]; then printf '%s\n' "$ecdsa" >>"$AUTHORIZED_KEYS"; fi
+    cp "$AUTHORIZED_KEYS" "$TEST_TMP/before"
+    if [[ "$scenario" == single-keep ]]; then replies=('' 1 ''); else replies=('' n "$rsa"); fi
+    collect_public_key >"$TEST_TMP/box" 2>"$TEST_TMP/warnings"
+    [[ "$prompt_index" == "${#replies[@]}" && -z "$DELETE_KEY_FINGERPRINTS" ]]
+    cmp "$TEST_TMP/before" "$AUTHORIZED_KEYS"
+    grep -Fq "[1] $fingerprint fixture（ED25519）（当前会话，不能删）" "$TEST_TMP/box"
+    if [[ "$scenario" == multi-paste ]]; then
+      grep -Fq '输入编号 = 删掉这几把' "$TEST_TMP/prompts"
+    else
+      grep -Fxq '回车 = 保留；输入 n = 改为粘贴新公钥: ' "$TEST_TMP/prompts"
+    fi
+    if [[ "$scenario" == single-keep ]]; then
+      [[ "$REUSE_PUBLIC_KEY" == true && "$REUSED_KEY_FINGERPRINTS" == "$fingerprint" ]]
+      [[ $(grep -Fxc '回车 = 保留；输入 n = 改为粘贴新公钥: ' "$TEST_TMP/prompts") == 2 ]]
+      cat "$TEST_TMP/box"
+      sed -n '2p' "$TEST_TMP/prompts"
+      grep -F '只有当前会话这一把，不能删；回车 = 保留，输入 n = 改为粘贴新公钥。' "$TEST_TMP/warnings"
+      sed -n '3p' "$TEST_TMP/prompts"
+      install_authorized_key
+      cmp "$TEST_TMP/before" "$AUTHORIZED_KEYS"
+    else
+      grep -Fxq '请输入新的 SSH 公钥: ' "$TEST_TMP/prompts"
+      [[ "$REUSE_PUBLIC_KEY" == false && "$PUBLIC_KEY" == "$rsa" ]]
+    fi
   )
 done
 

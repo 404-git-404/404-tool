@@ -1452,6 +1452,7 @@ initial_key_label() {
   if key_info=$(LC_ALL=C.UTF-8 ssh-keygen -l -f /dev/stdin < <(printf '%s\n' "$line") 2>/dev/null) &&
      [[ "$key_info" =~ $key_info_pattern ]]; then
     comment=${BASH_REMATCH[1]}
+    comment=${comment//$'\t'/ }; comment=${comment//$'\n'/ }; comment=${comment//$'\r'/ }; comment=${comment//$'\e'/ }
     key_type=${BASH_REMATCH[2]}
   fi
   if [[ -z "$comment" || "$comment" == 'no comment' ]]; then comment='无注释'; fi
@@ -1500,7 +1501,9 @@ select_existing_keys() {
     ui_box_line "[$((i + 1))] $fp ${labels[$fp]}$marks"
   done
   ui_box_bottom
-  if (( session_number )); then
+  if (( session_number && count == 1 )); then
+    prompt='回车 = 保留；输入 n = 改为粘贴新公钥: '
+  elif (( session_number )); then
     prompt='回车 = 全部保留；输入编号 = 删掉这几把（空格分隔）；输入 n = 改为粘贴新公钥: '
   else
     log '无法确定当前会话使用的钥匙：不能删除公钥，只能全部保留或改为粘贴新公钥'
@@ -1519,6 +1522,9 @@ select_existing_keys() {
     esac
     if (( ! session_number )); then
       warn '无法确定当前会话使用的钥匙，不能删除；回车 = 全部保留，输入 n = 改为粘贴新公钥。'
+      continue
+    elif (( count == 1 )); then
+      warn '只有当前会话这一把，不能删；回车 = 保留，输入 n = 改为粘贴新公钥。'
       continue
     fi
     selected=()
@@ -1624,6 +1630,7 @@ install_selected_keys() {
   if ! make_mutable "$AUTHORIZED_KEYS" ||
      ! install -o root -g root -m 0600 -T -- "$stage" "$tmp" ||
      ! mv -fT -- "$tmp" "$AUTHORIZED_KEYS"; then
+    rm -f -- "$tmp"
     die '替换 authorized_keys 失败。'
   fi
   if ! after=$(ssh_public_key_fingerprints "$AUTHORIZED_KEYS" | sort -u) ||
@@ -1678,6 +1685,7 @@ rollback_ssh_keys() {
   SSH_KEYS_TX=false
   local mode owner directory="${AUTHORIZED_KEYS%/*}"
   make_mutable "$AUTHORIZED_KEYS"
+  rm -f -- "$directory/.authorized_keys.404-tool.tmp"
   if [[ -f "$BACKUP_DIR/ssh/authorized_keys" ]]; then
     cp -a -- "$BACKUP_DIR/ssh/authorized_keys" "$AUTHORIZED_KEYS" || warn '无法恢复 authorized_keys。'
   else
@@ -4347,13 +4355,13 @@ write_trusted_keys() {
   fi
   install -d -o root -g root -m 0700 "${TRUSTED_KEYS_STATE%/*}"
   if [[ ! -f "$state" ]]; then state=/dev/null; fi
-  if [[ -n "$session" ]]; then
-    # Hardening appends one decision. Seed the session only on the first decision.
+  if (( $# == 3 )); then
+    # Hardening always appends, even when the session key is absent from this file.
     awk -F '\t' -v p="$file" -v session="$session" -v fp="$fingerprints" '
       { print }
       $1 == p { recorded=1; if ($2 == fp) known=1 }
       END {
-        if (!recorded && session != fp) print p "\t" session
+        if (!recorded && session != "" && session != fp) print p "\t" session
         if (!known) print p "\t" fp
       }' "$state" >"$TMP_DIR/trusted-keys" || die '公钥指纹记录生成失败。'
   else
@@ -5184,10 +5192,15 @@ hardening_trust_key() {
     warn '当前会话发生变化，跳过。'
     return 0
   fi
+  if ! audit_regular_key_path "$file"; then
+    warn '公钥路径不安全，跳过。'
+    return 0
+  fi
   if ! fingerprints=$(ssh_public_key_fingerprints "$file") || ! grep -Fxq "$fp" <<<"$fingerprints"; then
     warn '这把公钥已不在文件里，跳过。'
     return 0
   fi
+  if ! grep -Fxq "$session" <<<"$fingerprints"; then session=''; fi
   write_trusted_keys "$file" "$fp" "$session"
   log "已标记为你的钥匙，以后体检不再列出：$fp"
   HARDENING_ACTIONS+=("已把 $file 中的 $fp 标记为你的钥匙；恢复：从 $TRUSTED_KEYS_STATE 删掉这一行")
@@ -5402,7 +5415,11 @@ run_security_hardening() {
         key_label=${key_label#*；}
         key_label=${key_label%；*}
         key_label=${key_label%；*}
-        key_count="共 $(ssh_public_key_fingerprints "$target" | sort -u | wc -l) 把"
+        key_count=0
+        if audit_regular_key_path "$target"; then
+          key_count=$(ssh_public_key_fingerprints "$target" | sort -u | wc -l) || key_count=0
+        fi
+        key_count="共 $key_count 把"
         printf '\n%s：%s；%s\n' "$target" "$ownership" "$key_count"
         if [[ -z "$AUDIT_SESSION_KEY" || "$fp" == "$AUDIT_SESSION_KEY" ]]; then log '当前会话的钥匙或会话无法确定，禁止删除。'; continue; fi
         while true; do
