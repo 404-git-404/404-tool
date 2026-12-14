@@ -307,6 +307,107 @@ for scenario in yes no all-protected partial collateral incomplete changed; do
   )
 done
 
+# Redirect the terminal probe and log directory only in the two functions under test.
+(
+  sed -n '
+    /^cleanup_atop() {$/,/^}$/ {
+      s|local log_dir=/var/log/atop|local log_dir="$fixture/atop"|
+      p
+    }
+    /^run_system_cleanup() {$/,/^}$/ {
+      s|/dev/tty|"$fixture/tty"|
+      p
+    }
+  ' "$repo/debian-init.sh" >"$test_dir/atop-functions"
+  grep -Fq "local log_dir=\"\$fixture/atop\"" "$test_dir/atop-functions"
+  # shellcheck disable=SC1091
+  source "$test_dir/atop-functions"
+  VERSION_ID=13
+  root_free_kib() { echo 2097152; }
+  df() { printf 'header\n/dev/test 4194304 2097152 2097152 50%% /\n'; }
+  swapon() { :; }
+  run_safe_cleanup() { SAFE_CLEANUP_APT=完成 SAFE_CLEANUP_JOURNAL=完成 SAFE_CLEANUP_TMPFILES=完成; }
+  cleanup_orphan_packages() { CLEANUP_RESULT=测试跳过; }
+  cleanup_old_kernels() { CLEANUP_RESULT=测试跳过; }
+  systemctl() { [[ "$1 $2" == 'is-active atop.service' ]] || fail "unexpected systemctl call: $*"; echo failed; return 3; }
+  dpkg-query() {
+    [[ "$# $1 $3" == '3 -W atop' ]] || fail "unexpected dpkg-query call: $*"
+    case "$2" in
+      "-f=\${db:Status-Abbrev}")
+        [[ "$scenario" != absent ]] || { echo 'atop not found' >&2; return 1; }
+        printf 'ii ' ;;
+      --)
+        if [[ "$scenario" == version && -s "$trace" ]]; then printf 'atop\t2\n'; else printf 'atop\t1\n'; fi ;;
+      *) fail "unexpected dpkg-query call: $*" ;;
+    esac
+  }
+  apt-get() {
+    [[ "$# $1 $2 $3 $4 $5 $6" == '6 -s -o APT::Get::AutomaticRemove=false remove -- atop' ]] || fail "unexpected APT call: $*"
+    printf 'Remv atop [1]\n'
+    if [[ "$scenario" == collateral || ( "$scenario" == plan && -s "$trace" ) ]]; then
+      printf 'Remv other [1]\n0 upgraded, 0 newly installed, 2 to remove and 0 not upgraded.\n'
+    else
+      printf '0 upgraded, 0 newly installed, 1 to remove and 0 not upgraded.\n'
+    fi
+  }
+  dpkg() {
+    if [[ "$1" == --audit ]]; then return 0; fi
+    [[ "$# $1 $2 $3" == '3 --purge -- atop' ]] || fail "unexpected dpkg call: $*"
+    echo purge >>"$trace"
+    [[ "$scenario" != failure ]]
+  }
+  read_tty() {
+    [[ "$1" == '卸载 atop（连同它的配置和 /var/log/atop 日志）？ [y/n] ' ]] || fail "unexpected prompt: $1"
+    echo prompt >>"$trace"
+    printf '%s\n' "$1"
+    if [[ "$scenario" == no ]]; then printf -v "$2" n; else printf -v "$2" y; fi
+  }
+
+  trace="$test_dir/atop-trace"
+  output="$test_dir/atop-output"
+  for scenario in no-tty absent no collateral plan version failure yes symlink; do
+    fixture="$test_dir/atop-$scenario"
+    mkdir "$fixture"
+    : >"$trace"
+    if [[ "$scenario" == no-tty ]]; then
+      run_system_cleanup >"$output"
+      grep -Fq 'atop：跳过（无交互终端）' "$output"
+      [[ ! -s "$trace" ]]
+      continue
+    fi
+    touch "$fixture/tty"
+    if [[ "$scenario" == symlink ]]; then
+      mkdir "$fixture/keep"
+      touch "$fixture/keep/log"
+      ln -s "$fixture/keep" "$fixture/atop"
+    else
+      mkdir "$fixture/atop"
+      touch "$fixture/atop/log"
+    fi
+    if [[ "$scenario" == yes ]]; then
+      run_system_cleanup >"$output"
+      grep -Fxq '检测到 atop（商家镜像常见预装）：atop.service 状态 failed' "$output"
+      grep -Eq '^(│|\|) atop：已卸载 +(│|\|)$' "$output"
+      [[ "$(cat "$trace")" == $'prompt\npurge' && ! -e "$fixture/atop" ]]
+      grep -F atop "$output"
+      continue
+    fi
+    cleanup_atop >"$output" 2>&1
+    case "$scenario" in
+      absent) [[ "$CLEANUP_RESULT" == 未安装 && ! -s "$output" && ! -s "$trace" ]] ;;
+      no) [[ "$CLEANUP_RESULT" == 用户跳过 && "$(cat "$trace")" == prompt ]] ;;
+      collateral)
+        [[ "$CLEANUP_RESULT" == '跳过（卸载 atop 会连带其他软件包）' && ! -s "$trace" ]]
+        grep -Fxq 'Remv other [1]' "$output"
+        grep -Fxq '0 upgraded, 0 newly installed, 2 to remove and 0 not upgraded.' "$output" ;;
+      plan|version) [[ "$CLEANUP_RESULT" == '跳过（删除计划或包版本已变化）' && "$(cat "$trace")" == prompt ]] ;;
+      failure) [[ "$CLEANUP_RESULT" == '失败（包管理器返回错误）' && "$(cat "$trace")" == $'prompt\npurge' ]] ;;
+      symlink) [[ "$CLEANUP_RESULT" == 已卸载 && -L "$fixture/atop" && -f "$fixture/keep/log" ]] ;;
+    esac
+    [[ -f "$fixture/atop/log" ]] || fail "atop log unexpectedly removed: $scenario"
+  done
+)
+
 sed "s|^readonly BACKUP_ROOT=.*|readonly BACKUP_ROOT='$test_dir/exit-backups'|" "$repo/debian-init.sh" >"$test_dir/exit-installer"
 for scenario in empty previous nonempty; do
   status=0
@@ -369,10 +470,11 @@ done
   swapon() { [[ "$1" == --show=NAME,SIZE && "$2" == --bytes ]]; printf 'NAME SIZE\n/swapfile-vps-init 536866816\n'; }
   swapoff() { fail 'cleanup called swapoff'; }
   : >"$trace"
-  # Set both optional operations aside in this reporting fixture, even when
+  # Set optional operations aside in this reporting fixture, even when
   # the developer launches it from an interactive terminal.
   cleanup_orphan_packages() { CLEANUP_RESULT='测试跳过'; }
   cleanup_old_kernels() { CLEANUP_RESULT='测试跳过'; }
+  cleanup_atop() { CLEANUP_RESULT='测试跳过'; }
   after_cleanup=1048577
   main --cleanup-only >"$test_dir/report"
   [[ "$(cat "$trace")" == $'apt\njournal\ntmpfiles' ]]

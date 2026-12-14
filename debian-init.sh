@@ -6489,6 +6489,42 @@ cleanup_old_kernels() {
   cleanup_remove_packages 旧内核 "$versions" "${packages[@]}"
 }
 
+cleanup_atop() {
+  local status audit service plan actual versions current
+  local log_dir=/var/log/atop
+  CLEANUP_RESULT='跳过（缺少 APT 或 dpkg 工具）'
+  command -v apt-get >/dev/null && command -v dpkg >/dev/null && command -v dpkg-query >/dev/null || return 0
+  CLEANUP_RESULT='未安装'
+  status=$(dpkg-query -W -f='${db:Status-Abbrev}' atop 2>/dev/null) && [[ "$status" == ii* ]] || return 0
+  audit=$(dpkg --audit) && [[ -z "$audit" ]] || { CLEANUP_RESULT='跳过（dpkg 状态异常）'; return; }
+
+  service=$(systemctl is-active atop.service 2>/dev/null || true)
+  printf '检测到 atop（商家镜像常见预装）：atop.service 状态 %s\n' "${service:-未知}"
+  if ! plan=$(apt-get -s -o APT::Get::AutomaticRemove=false remove -- atop) ||
+     ! actual=$(cleanup_apt_plan "$plan") || [[ "$actual" != atop ]]; then
+    printf '%s\n' "$plan"
+    CLEANUP_RESULT='跳过（卸载 atop 会连带其他软件包）'
+    return
+  fi
+  CLEANUP_RESULT='跳过（删除计划或包版本已变化）'
+  versions=$(dpkg-query -W -- atop) && [[ -n "$versions" ]] || return 0
+  if ! ask_yes_no '卸载 atop（连同它的配置和 /var/log/atop 日志）？' false; then
+    CLEANUP_RESULT='用户跳过'
+    return
+  fi
+  plan=$(apt-get -s -o APT::Get::AutomaticRemove=false remove -- atop) &&
+    actual=$(cleanup_apt_plan "$plan") && [[ "$actual" == atop ]] &&
+    current=$(dpkg-query -W -- atop) && [[ "$current" == "$versions" ]] || return 0
+  if ! dpkg --purge -- atop; then
+    CLEANUP_RESULT='失败（包管理器返回错误）'
+    return
+  fi
+  if [[ -d "$log_dir" && ! -L "$log_dir" ]]; then
+    rm -rf --one-file-system -- "$log_dir" || warn '无法删除 /var/log/atop，请手动检查。'
+  fi
+  CLEANUP_RESULT='已卸载'
+}
+
 run_safe_cleanup() {
   SAFE_CLEANUP_APT='跳过（缺少 apt-get）'
   SAFE_CLEANUP_JOURNAL='跳过（缺少 journalctl）'
@@ -6519,7 +6555,7 @@ run_safe_cleanup() {
 
 run_system_cleanup() {
   CURRENT_STEP='系统清理'
-  local before after total used orphans kernels gained swaps=''
+  local before after total used orphans kernels atop gained swaps=''
   local before_display after_display='' space_status enough_space=false
   local CLEANUP_RESULT
   before=$(root_free_kib) || die '无法读取清理前的根分区空间。'
@@ -6536,8 +6572,9 @@ run_system_cleanup() {
   if ( : </dev/tty ) 2>/dev/null; then
     cleanup_orphan_packages; orphans=$CLEANUP_RESULT
     cleanup_old_kernels; kernels=$CLEANUP_RESULT
+    cleanup_atop; atop=$CLEANUP_RESULT
   else
-    orphans='跳过（无交互终端）'; kernels=$orphans
+    orphans='跳过（无交互终端）'; kernels=$orphans; atop=$orphans
   fi
   if after=$(root_free_kib); then
     after_display=$(format_mib "$after")
@@ -6577,6 +6614,7 @@ run_system_cleanup() {
   ui_box_line "临时文件：$SAFE_CLEANUP_TMPFILES"
   ui_box_line "无用软件包：$orphans"
   ui_box_line "旧内核：$kernels"
+  ui_box_line "atop：$atop"
   ui_box_line 'Swap：未修改'
   ui_box_bottom
   if [[ -z "$after_display" ]]; then warn '无法读取清理后的根分区空间。'; fi
