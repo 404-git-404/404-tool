@@ -6491,12 +6491,14 @@ cleanup_old_kernels() {
 
 cleanup_atop() {
   local status audit service plan actual versions current
-  local log_dir=/var/log/atop
   CLEANUP_RESULT='跳过（缺少 APT 或 dpkg 工具）'
   command -v apt-get >/dev/null && command -v dpkg >/dev/null && command -v dpkg-query >/dev/null || return 0
   CLEANUP_RESULT='未安装'
   status=$(dpkg-query -W -f='${db:Status-Abbrev}' atop 2>/dev/null) && [[ "$status" == ii* ]] || return 0
-  audit=$(dpkg --audit) && [[ -z "$audit" ]] || { CLEANUP_RESULT='跳过（dpkg 状态异常）'; return; }
+  if ! audit=$(dpkg --audit) || [[ -n "$audit" ]]; then
+    CLEANUP_RESULT='跳过（dpkg 状态异常）'
+    return
+  fi
 
   service=$(systemctl is-active atop.service 2>/dev/null || true)
   printf '检测到 atop（商家镜像常见预装）：atop.service 状态 %s\n' "${service:-未知}"
@@ -6519,28 +6521,30 @@ cleanup_atop() {
     CLEANUP_RESULT='失败（包管理器返回错误）'
     return
   fi
-  if [[ -d "$log_dir" && ! -L "$log_dir" ]]; then
-    rm -rf --one-file-system -- "$log_dir" || warn '无法删除 /var/log/atop，请手动检查。'
+  if [[ -d "$ATOP_LOG_DIR" && ! -L "$ATOP_LOG_DIR" ]]; then
+    rm -rf --one-file-system -- "$ATOP_LOG_DIR" || warn "无法删除 $ATOP_LOG_DIR，请手动检查。"
   fi
   CLEANUP_RESULT='已卸载'
 }
 
+ATOP_LOG_DIR=/var/log/atop
 CERT_SCAN_ROOT=/etc/ssl
 CERT_REF_DIRS=(/etc /usr/local/etc)
 
 # Inspect the first certificate in each PEM file, retaining the earliest expiry.
 cleanup_certificate_info() {
-  local path=$1 file end parsed epoch day earliest='' first='' san subject now days unreadable=false
+  local path=$1 file end parsed epoch day earliest='' first='' san subject now days
   local -n cert_info=$2
-  cert_info=(["count"]=0 ["domain"]=未知域名 ["date"]=未知 ["status"]=无法读取 ["color"]="$C_YELLOW")
+  cert_info=(["count"]=0 ["unreadable"]=0 ["domain"]=未知域名 ["date"]=未知 ["status"]=无法读取 ["color"]="$C_YELLOW")
   while IFS= read -r -d '' file; do
     grep -Fxq -e '-----BEGIN CERTIFICATE-----' -e $'-----BEGIN CERTIFICATE-----\r' "$file" || continue
-    (( ++cert_info["count"] ))
     if ! end=$(openssl x509 -noout -enddate -in "$file" 2>/dev/null) ||
+       [[ "$end" != notAfter=* || -z "${end#notAfter=}" ]] ||
        ! parsed=$(date -u -d "${end#notAfter=}" '+%s %F' 2>/dev/null); then
-      unreadable=true
+      (( ++cert_info["unreadable"] ))
       continue
     fi
+    (( ++cert_info["count"] ))
     IFS=' ' read -r epoch day <<<"$parsed"
     if [[ -z "$earliest" ]] || (( epoch < earliest )); then
       earliest=$epoch
@@ -6549,22 +6553,25 @@ cleanup_certificate_info() {
     fi
   done < <(find "$path" -xdev -type f -size -1048577c -print0)
 
-  (( cert_info["count"] > 0 )) || return 1
+  (( cert_info["count"] + cert_info["unreadable"] > 0 )) || return 1
   [[ -n "$first" ]] || return 0
   san=$(openssl x509 -noout -ext subjectAltName -in "$first" 2>/dev/null) || san=''
-  if [[ "$san" =~ DNS:([^,[:space:]]+) ]]; then
-    cert_info["domain"]=${BASH_REMATCH[1]}
+  if [[ "$san" =~ (^|[,[:space:]])DNS:([^,[:space:]]+) ]]; then
+    cert_info["domain"]=${BASH_REMATCH[2]}
   else
     subject=$(openssl x509 -noout -subject -nameopt RFC2253 -in "$first" 2>/dev/null) || subject=''
     if [[ "${subject#subject=}" =~ (^|[,+])CN=([^,+]+) ]]; then cert_info["domain"]=${BASH_REMATCH[2]}; fi
   fi
-  [[ "$unreadable" == false ]] || return 0
-  now=$(date -u +%s)
   if ! openssl x509 -noout -checkend 0 -in "$first" >/dev/null 2>&1; then
-    cert_info["status"]="已过期 $(( (now - earliest) / 86400 )) 天"
+    now=$(date -u +%s)
+    days=$(( (now - earliest) / 86400 ))
+    if (( days < 0 )); then days=0; fi
+    cert_info["status"]="已过期 $days 天"
     cert_info["color"]=$C_RED
   elif ! openssl x509 -noout -checkend 2592000 -in "$first" >/dev/null 2>&1; then
+    now=$(date -u +%s)
     days=$(( (earliest - now + 86399) / 86400 ))
+    if (( days < 1 )); then days=1; elif (( days > 30 )); then days=30; fi
     cert_info["status"]="$days 天后到期"
   else
     cert_info["status"]=有效
@@ -6598,20 +6605,20 @@ cleanup_certificate_references() {
 cleanup_certificate_line() {
   local prefix=$1 status=$2 suffix=$3 color=$4
   local LC_ALL=C.UTF-8
-  local text="$prefix$status$suffix" segment rendered start=${#prefix} length=${#status} offset=0 left right
+  local text="$prefix$status$suffix" segment rendered start=${#prefix} length=${#status} offset=0 pad=0 left right
   if [[ -z "$color" ]]; then ui_box_line "$text"; return; fi
   ui_wrap_text "$text" "$(( UI_WIDTH - 4 ))"
   for segment in "${UI_WRAP_SEGS[@]}"; do
-    if (( offset > 0 )); then offset=$((offset - 2)); fi
-    left=$((start - offset))
+    left=$((pad + start - offset))
     right=$((left + length))
     rendered=$segment
-    if (( left < ${#segment} && right > 0 )); then
-      if (( left < 0 )); then left=0; fi
+    if (( left < ${#segment} && right > pad )); then
+      if (( left < pad )); then left=$pad; fi
       rendered="${segment:0:left}$color${segment:left:right-left}$C_RESET${segment:right}"
     fi
     ui_box_line "$segment" "$rendered"
-    offset=$((offset + ${#segment}))
+    offset=$((offset + ${#segment} - pad))
+    pad=2
   done
 }
 
@@ -6644,6 +6651,7 @@ cleanup_certificates() {
     prefix="[$count] $path  ${info[domain]}  到期 ${info[date]}  "
     suffix=''
     if (( info[count] > 1 )); then suffix="（含 ${info[count]} 张证书）"; fi
+    if (( info[count] && info[unreadable] )); then suffix+="（另有 ${info[unreadable]} 个文件无法读取）"; fi
     suffix+=$(cleanup_certificate_references "$path")
     items[$count,prefix]=$prefix
     items[$count,status]=${info[status]}

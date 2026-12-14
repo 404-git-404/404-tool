@@ -309,19 +309,14 @@ for scenario in yes no all-protected partial collateral incomplete changed; do
   )
 done
 
-# Redirect the terminal probe and log directory only in the two functions under test.
+# Redirect the terminal probe in run_system_cleanup for both sets of tests.
 (
   sed -n "
-    /^cleanup_atop() {$/,/^}$/ {
-      s|local log_dir=/var/log/atop|local log_dir=\$fixture/atop|
-      p
-    }
     /^run_system_cleanup() {$/,/^}$/ {
       s|/dev/tty|\"\$fixture/tty\"|
       p
     }
   " "$repo/debian-init.sh" >"$test_dir/cleanup-functions"
-  grep -Fq "local log_dir=\$fixture/atop" "$test_dir/cleanup-functions"
   # shellcheck disable=SC1091
   source "$test_dir/cleanup-functions"
   cleanup_certificates() { CLEANUP_RESULT=测试跳过; }
@@ -358,7 +353,10 @@ done
     fi
   }
   dpkg() {
-    if [[ "$1" == --audit ]]; then return 0; fi
+    if [[ "$1" == --audit ]]; then
+      if [[ "$scenario" == audit ]]; then echo 'unfinished package'; fi
+      return 0
+    fi
     [[ "$# $1 $2 $3" == '3 --purge -- atop' ]] || fail "unexpected dpkg call: $*"
     echo purge >>"$trace"
     [[ "$scenario" != failure ]]
@@ -370,8 +368,14 @@ done
     if [[ "$scenario" == no ]]; then printf -v "$2" n; else printf -v "$2" y; fi
   }
 
-  for scenario in no-tty absent no collateral plan version failure yes symlink; do
+  rm() {
+    [[ "$4" == "$fixture/atop" ]] || fail "unexpected log path: $4"
+    if [[ "$scenario" == rm-failure ]]; then return 1; fi
+    command rm "$@"
+  }
+  for scenario in no-tty absent audit no collateral plan version failure rm-failure yes symlink; do
     fixture="$test_dir/atop-$scenario"
+    ATOP_LOG_DIR="$fixture/atop"
     mkdir "$fixture"
     : >"$trace"
     if [[ "$scenario" == no-tty ]]; then
@@ -400,6 +404,10 @@ done
     fi
     cleanup_atop >"$output" 2>&1
     case "$scenario" in
+      audit) [[ "$CLEANUP_RESULT" == '跳过（dpkg 状态异常）' && ! -s "$trace" ]] ;;
+      rm-failure)
+        [[ "$CLEANUP_RESULT" == 已卸载 && "$(cat "$trace")" == $'prompt\npurge' ]]
+        grep -Fq "无法删除 $ATOP_LOG_DIR，请手动检查。" "$output" ;;
       absent) [[ "$CLEANUP_RESULT" == 未安装 && ! -s "$output" && ! -s "$trace" ]] ;;
       no) [[ "$CLEANUP_RESULT" == 用户跳过 && "$(cat "$trace")" == prompt ]] ;;
       collateral)
@@ -483,6 +491,56 @@ CA
   openssl x509 -noout -ext subjectAltName -in "$b/fullchain.pem"
   openssl x509 -noout -subject -nameopt RFC2253 -in "$b/fullchain.pem"
 
+  openssl req -new -x509 -key "$a/privkey.pem" -days 90 -subj /CN=fallback.example.com \
+    -addext 'subjectAltName=URI:https://example.org/DNS:fake,DNS:real.example.com' -out uri.pem
+  declare -A details=()
+  cleanup_certificate_info uri.pem details
+  [[ "${details[domain]}" == real.example.com ]] || fail 'matched DNS inside a URI'
+
+  # Record the actual order across command substitutions and simulate a clock jump.
+  (
+    clock_trace="$test_dir/clock-trace"
+    fake_end='notAfter=@4000000'
+    openssl() {
+      case "$3" in
+        -enddate) printf '%s' "$fake_end" ;;
+        -ext) echo DNS:real.example.com ;;
+        -checkend)
+          echo "$4" >>"$clock_trace"
+          [[ "$4" == 0 && "$expired" == false ]] ;;
+        *) fail "unexpected openssl arguments: $*" ;;
+      esac
+    }
+    date() {
+      if [[ "$2" == +%s ]]; then
+        echo now >>"$clock_trace"
+        echo "$fake_now"
+      else
+        command date "$@"
+      fi
+    }
+    expired=false
+    for fake_now in 1407999 4000001; do
+      : >"$clock_trace"
+      cleanup_certificate_info uri.pem details
+      [[ "$(cat "$clock_trace")" == $'0\n2592000\nnow' ]]
+      if [[ "$fake_now" == 1407999 ]]; then
+        [[ "${details[status]}" == '30 天后到期' ]]
+      else
+        [[ "${details[status]}" == '1 天后到期' ]]
+      fi
+    done
+    expired=true
+    fake_now=3900000
+    : >"$clock_trace"
+    cleanup_certificate_info uri.pem details
+    [[ "$(cat "$clock_trace")" == $'0\nnow' && "${details[status]}" == '已过期 0 天' ]]
+    for fake_end in '' 'notAfter=' '@4000000'; do
+      cleanup_certificate_info uri.pem details
+      [[ "${details[date]}" == 未知 && "${details[status]}" == 无法读取 ]]
+    done
+  )
+
   for dir in certs private managed; do cp "$loose" "$CERT_SCAN_ROOT/$dir/cert.pem"; done
   cp "$loose" "$CERT_SCAN_ROOT/managed.pem"
   cp "$loose" "$CERT_SCAN_ROOT/empty/oversized"
@@ -491,6 +549,7 @@ CA
   ln -s "$loose" "$CERT_SCAN_ROOT/empty/link.pem"
   printf 'ssl_certificate %s/fullchain.pem;\n' "$b" >"$test_dir/etc/web.conf"
   printf '%s2/x\n' "$a" >"$test_dir/local/similar"
+  printf '%s/aXexample.com/x\n' "$CERT_SCAN_ROOT" >"$test_dir/local/regex-lookalike"
   printf '%s/fullchain.pem\n' "$a" >"$a/self.conf"
 
   UI_WIDTH=256
@@ -513,6 +572,35 @@ CA
     cleanup_certificates <<<'' >"$cert_out"
     grep -Fq $'\033[31m已过期 7 天\033[0m' "$cert_out"
     grep -Fq $'\033[33m20 天后到期\033[0m' "$cert_out"
+
+    CERT_SCAN_ROOT="$test_dir/mixed"
+    mkdir -p "$CERT_SCAN_ROOT/mixed" "$CERT_SCAN_ROOT/damaged"
+    cp "$a/fullchain.pem" "$CERT_SCAN_ROOT/mixed/expired.pem"
+    printf '%s\n' '-----BEGIN CERTIFICATE-----' invalid >"$CERT_SCAN_ROOT/mixed/bad.pem"
+    cp "$CERT_SCAN_ROOT/mixed/bad.pem" "$CERT_SCAN_ROOT/damaged/one.pem"
+    cp "$CERT_SCAN_ROOT/mixed/bad.pem" "$CERT_SCAN_ROOT/damaged/two.pem"
+    cleanup_certificates <<<'' >"$cert_out"
+    expiry_day="${end:0:4}-${end:4:2}-${end:6:2}"
+    grep -Fq "到期 $expiry_day  ${C_RED}已过期 7 天${C_RESET}（另有 1 个文件无法读取）" "$cert_out"
+    grep -Fq "到期 未知  ${C_YELLOW}无法读取${C_RESET} " "$cert_out"
+    grep -F "$CERT_SCAN_ROOT/" "$cert_out"
+    cp "$loose" "$CERT_SCAN_ROOT/mixed/later.pem"
+    cleanup_certificates <<<'' >"$cert_out"
+    grep -Fq "${C_RED}已过期 7 天${C_RESET}（含 2 张证书）（另有 1 个文件无法读取）" "$cert_out"
+
+    # The 68-column interior leaves four or eight columns for the status.
+    UI_WIDTH=72
+    prefix="[1] /etc/ssl/$(ui_repeat a 47)"
+    cleanup_certificate_line "${prefix}aaaa" 无法读取 '（含 2 张证书）' "$C_YELLOW" >"$cert_out"
+    mapfile -t wrapped <"$cert_out"
+    [[ "${wrapped[0]}" == *"${C_YELLOW}无法${C_RESET}"* ]]
+    [[ "${wrapped[1]}" == "${C_CYAN}${UI_V}${C_RESET}   ${C_YELLOW}读取${C_RESET}（含 2 张证书）"* ]]
+    cat "$cert_out"
+    cleanup_certificate_line "$prefix" 无法读取 '（含 2 张证书）' "$C_YELLOW" >"$cert_out"
+    mapfile -t wrapped <"$cert_out"
+    [[ "${wrapped[0]}" == *"${C_YELLOW}无法读取${C_RESET}"* ]]
+    [[ "${wrapped[1]}" == "${C_CYAN}${UI_V}${C_RESET}   （含 2 张证书）"* && "${wrapped[1]}" != *"$C_YELLOW"* ]]
+    cat "$cert_out"
   )
   cleanup_certificates <<<$'0\n5\n1 1\nx\n2\nn' >"$cert_out" 2>&1
   [[ $(grep -c '请输入 1～4 之间的编号' "$cert_out") == 4 ]]
@@ -555,7 +643,7 @@ CA
     grep -Fq "删除 $CERT_SCAN_ROOT/broken.pem 失败。" "$cert_out"
   )
   cleanup_certificates <<<$'1\ny' >"$cert_out"
-  grep -Fq '无法读取' "$cert_out"
+  grep -Fq '到期 未知  无法读取' "$cert_out"
   [[ "$CLEANUP_RESULT" == '已删除 1 项' && ! -e "$CERT_SCAN_ROOT/broken.pem" ]]
 )
 
