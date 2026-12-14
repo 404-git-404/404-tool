@@ -62,6 +62,7 @@ sed -e "s|^readonly AUDIT_ROOT=.*|readonly AUDIT_ROOT='$root'|" \
   -e "s|^readonly SINGBOX_CONFIG=.*|readonly SINGBOX_CONFIG='$root/etc/sing-box/config.json'|" \
   -e "s|^readonly CF_TIMER=.*|readonly CF_TIMER='$root/etc/systemd/system/vps-init-cloudflare-8443.timer'|" \
   -e "s|^readonly BACKUP_ROOT=.*|readonly BACKUP_ROOT='$work/hardening-backups'|"   -e "s|^readonly CLOUD_DISABLED_FLAG=.*|readonly CLOUD_DISABLED_FLAG='$root/etc/cloud/cloud-init.disabled'|"   -e "s|/root/vps-hardening-|$work/vps-hardening-|" \
+  -e "s|</dev/tty|<$work/tty-input|g" \
   -e "s|/dev/tty|$work/tty|g" "$repo/debian-init.sh" >"$work/installer"
 # shellcheck disable=SC1091
 source "$work/installer"
@@ -1150,6 +1151,7 @@ await_text() { local i; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19
 )
 for reply in skip d m count; do
   (
+    printf 'Testing key prompt: %s\n' "$reply"
     rm -f "$TRUSTED_KEYS_STATE"
     printf '%s\n%s\n' "$current" "$other" >"$file"
     chmod 600 "$file"
@@ -1163,27 +1165,24 @@ for reply in skip d m count; do
     : >"$work/tty"
     C_TTY_BOLD=$'\033[1m' C_TTY_YELLOW=$'\033[33m' C_TTY_RESET=$'\033[0m'
     eval "render_$(declare -f read_tty)"
+    # Use separate input and output files so read_tty can render and read normally.
     # shellcheck disable=SC2317
     read_tty() {
+      local question=$expected_question input
       if [[ "$reply:$replies" == d:1 ]]; then grep -Fxq "$invalid" "$work/tty"; fi
-      render_read_tty "$@"
-    }
-    # Keep the real read_tty renderer. Supply only the answer at the read builtin.
-    # shellcheck disable=SC2317
-    read() {
-      if [[ "${FUNCNAME[1]:-}" != render_read_tty ]]; then builtin read -r "$@"; return; fi
-      local question=$expected_question
       replies=$((replies + 1))
       if [[ "$reply:$replies" == count:2 ]]; then question="这把公钥 $last_fp last（ED25519）：$choices"; fi
-      [[ $(<"$work/tty") == "${C_TTY_BOLD}${C_TTY_YELLOW}${question}${C_TTY_RESET}" ]] || fail "unexpected prompt: $(<"$work/tty")"
-      printf '%s\n' "$question"
       case "$reply:$replies" in
-        skip:1|count:2) printf -v "$2" '' ;;
-        d:1) printf -v "$2" 'y' ;;
-        d:2|count:1) printf -v "$2" ' d ' ;;
-        m:1) printf -v "$2" $' \tM ' ;;
+        skip:1|count:2) input='' ;;
+        d:1) input=y ;;
+        d:2|count:1) input=' d ' ;;
+        m:1) input=$' \tM ' ;;
         *) fail 'extra key prompt' ;;
       esac
+      printf '%s\n' "$input" >"$work/tty-input"
+      render_read_tty "$@"
+      [[ $(<"$work/tty") == "${C_TTY_BOLD}${C_TTY_YELLOW}${question}${C_TTY_RESET}" ]] || fail "unexpected prompt: $(<"$work/tty")"
+      printf '%s\n' "$question"
     }
     output="$work/key-flow-$reply"
     run_security_hardening >"$output"
