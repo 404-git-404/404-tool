@@ -227,6 +227,7 @@ if grep -Fq '按 1 条处理' "$work/last.out"; then fail 'single IPv6 default r
 
 t_v6_two_routes() {
   FAKE_V6_ROUTE=$'default via 2001:db8:ff::1 dev eth0 metric 1024\ndefault via 2001:db8:ff::2 dev eth1 metric 1024'
+  FAKE_ADDR6[eth0]='2: eth0    inet6 2001:db8:1::a/64 scope global'
   reinstall_check_ipv6
 }
 expect_die 'IPv6 two default routes' '无法重装：存在多条不同的 IPv6 默认路由（当前 2 条，网关或网卡不同）' t_v6_two_routes
@@ -243,11 +244,13 @@ expect_ok 'IPv6 two default routes with the same gateway and NIC' t_v6_same_rout
 grep -Fxq '[INFO] IPv6 默认路由有 2 条，网关和网卡相同，按 1 条处理' "$work/last.out" || fail 'merged IPv6 default routes not logged'
 t_v6_routes_gw() {
   FAKE_V6_ROUTE=$'default via fe80::1 dev eth0 proto ra metric 1002\ndefault via fe80::2 dev eth0 proto ra metric 1024'
+  FAKE_ADDR6[eth0]='2: eth0    inet6 2001:db8:1::a/64 scope global'
   reinstall_check_ipv6
 }
 expect_die 'IPv6 two default routes, different gateways' '无法重装：存在多条不同的 IPv6 默认路由（当前 2 条，网关或网卡不同）' t_v6_routes_gw
 t_v6_routes_dev() {
   FAKE_V6_ROUTE=$'default via fe80::1 dev eth0 proto ra metric 1002\ndefault via fe80::1 dev eth1 proto ra metric 1024'
+  FAKE_ADDR6[eth0]='2: eth0    inet6 2001:db8:1::a/64 scope global'
   reinstall_check_ipv6
 }
 expect_die 'IPv6 two default routes, different NICs' '无法重装：存在多条不同的 IPv6 默认路由（当前 2 条，网关或网卡不同）' t_v6_routes_dev
@@ -283,6 +286,52 @@ t_dual_nic() {
   [[ "$REINSTALL_HOST" == vps-test ]] || fail 'hostname'
 }
 expect_ok 'IPv4 and IPv6 on different NICs' t_dual_nic
+
+# IPv6 default routes whose NICs have no usable global IPv6 address: IPv6 stays unconfigured
+# with a warning instead of failing. FAKE_ADDR6 values are set in each case (subshells).
+uefi_v6_noaddr() {
+  reinstall_check_ipv6
+  [[ "$REINSTALL_V6_MODE" == none && -z "$REINSTALL_V6_IFACE$REINSTALL_V6_ADDR$REINSTALL_V6_GW" ]] ||
+    fail "v6 no address: $REINSTALL_V6_MODE [$REINSTALL_V6_IFACE] [$REINSTALL_V6_ADDR] [$REINSTALL_V6_GW]"
+  printf 'noaddr=%s\n' "$REINSTALL_V6_ROUTES_NOADDR"
+}
+uefi_v6_three_gw() {
+  FAKE_V6_ROUTE=$'default via fe80::1 dev eth0 proto ra metric 1024\ndefault via fe80::2 dev eth0 proto ra metric 1024\ndefault via fe80::3 dev eth0 proto ra metric 1024'
+  uefi_v6_noaddr
+}
+expect_ok 'IPv6: three gateways on one NIC without a global address' uefi_v6_three_gw
+grep -Fxq '[WARN] 检测到 3 条 IPv6 默认路由，但对应网卡上没有全局 IPv6 地址：当前 IPv6 不可用，重装后不配置 IPv6' "$work/last.out" ||
+  fail 'IPv6 routes without an address: warning missing'
+grep -Fxq 'noaddr=3' "$work/last.out" || fail 'IPv6 routes without an address: count not kept'
+# Only a deprecated address left: the same filter as the address check, so still none.
+uefi_v6_single_noaddr() {
+  FAKE_V6_ROUTE='default via fe80::1 dev eth0 proto ra metric 1024 pref medium'
+  FAKE_ADDR6[eth0]='2: eth0    inet6 2001:db8:1::a/64 scope global deprecated dynamic'
+  uefi_v6_noaddr
+}
+expect_ok 'IPv6: one route, NIC without a usable global address' uefi_v6_single_noaddr
+grep -Fxq '[WARN] 检测到 1 条 IPv6 默认路由，但对应网卡上没有全局 IPv6 地址：当前 IPv6 不可用，重装后不配置 IPv6' "$work/last.out" ||
+  fail 'single IPv6 route without an address: warning missing'
+grep -Fxq 'noaddr=1' "$work/last.out" || fail 'single IPv6 route without an address: count'
+uefi_v6_two_nics_noaddr() {
+  FAKE_V6_ROUTE=$'default via fe80::1 dev eth0 proto ra metric 1024\ndefault via fe80::1 dev eth1 proto ra metric 1024'
+  uefi_v6_noaddr
+}
+expect_ok 'IPv6: routes on two NICs, neither with a global address' uefi_v6_two_nics_noaddr
+grep -Fxq 'noaddr=2' "$work/last.out" || fail 'IPv6 routes on two NICs without addresses: count'
+uefi_v6_two_gw_addr() {
+  FAKE_V6_ROUTE=$'default via fe80::1 dev eth0 proto ra metric 1024\ndefault via fe80::2 dev eth0 proto ra metric 1024'
+  FAKE_ADDR6[eth0]='2: eth0    inet6 2001:db8:1::a/64 scope global'
+  reinstall_check_ipv6
+}
+expect_die 'IPv6: two gateways, NIC with a global address' '无法重装：存在多条不同的 IPv6 默认路由（当前 2 条，网关或网卡不同）' uefi_v6_two_gw_addr
+uefi_v6_one_nic_addr() {
+  FAKE_V6_ROUTE=$'default via fe80::1 dev eth0 proto ra metric 1024\ndefault via fe80::1 dev eth1 proto ra metric 1024'
+  FAKE_ADDR6[eth1]='3: eth1    inet6 2001:db8:1::a/64 scope global'
+  reinstall_check_ipv6
+}
+expect_die 'IPv6: two NICs, only one with a global address' '无法重装：存在多条不同的 IPv6 默认路由（当前 2 条，网关或网卡不同）' uefi_v6_one_nic_addr
+if grep -Fq '没有全局 IPv6 地址' "$work/last.out"; then fail 'IPv6 warned about missing addresses although one NIC has one'; fi
 
 # ---- 3. Disk checks with a fake /sys -----------------------------------------
 
@@ -477,8 +526,91 @@ awk '/测试：公钥文件改读/ {k=NR} /原根分区在 LVM（卷组 debian�
 expect_ok 'plain partition summary' lvm_summary ''
 if grep -Fq 'LVM' "$work/last.out"; then fail 'unexpected LVM summary'; fi
 
-t_efi() { use_paths "$work/efi"; mkdir -p "$REINSTALL_SYS_ROOT/firmware/efi"; reinstall_check_firmware; }
-expect_die 'EFI firmware' '无法重装：检测到' t_efi
+# ---- 3a. firmware (fake /sys/firmware/efi) --------------------------------------
+uefi_sb_name='SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c'
+# uefi_fw <case> <fw_platform_size | - (missing) | none (no firmware/efi)> <SecureBoot bytes for
+# printf %b | - (missing)>: build the fake tree, run the check and print the result.
+uefi_fw() {
+  local efi
+  use_paths "$work/uefi-fw-$1"
+  efi="$REINSTALL_SYS_ROOT/firmware/efi"
+  if [[ "$2" != none ]]; then
+    mkdir -p "$efi/efivars"
+    if [[ "$2" != - ]]; then printf '%s\n' "$2" >"$efi/fw_platform_size"; fi
+    if [[ "$3" != - ]]; then printf '%b' "$3" >"$efi/efivars/$uefi_sb_name"; fi
+  fi
+  reinstall_check_firmware
+  printf 'firmware=%s\n' "$REINSTALL_FIRMWARE"
+}
+expect_ok 'firmware: no firmware/efi is BIOS' uefi_fw bios none -
+grep -Fxq 'firmware=bios' "$work/last.out" && grep -Fxq '[INFO] 固件：BIOS' "$work/last.out" || fail 'BIOS firmware not detected'
+expect_ok 'firmware: UEFI without a SecureBoot variable' uefi_fw nosb 64 -
+grep -Fxq 'firmware=uefi' "$work/last.out" || fail 'UEFI without SecureBoot variable not accepted'
+grep -Fxq '[INFO] 固件没有 Secure Boot 变量，按未开启处理' "$work/last.out" || fail 'missing SecureBoot variable not logged'
+grep -Fxq '[INFO] 固件：UEFI（64 位，Secure Boot 未开启）' "$work/last.out" || fail 'UEFI firmware not logged'
+expect_ok 'firmware: UEFI with Secure Boot off' uefi_fw sboff 64 '\0006\0000\0000\0000\0000'
+grep -Fxq 'firmware=uefi' "$work/last.out" || fail 'UEFI with Secure Boot off not accepted'
+if grep -Fq '没有 Secure Boot 变量' "$work/last.out"; then fail 'SecureBoot variable reported missing'; fi
+expect_die 'firmware: Secure Boot on' '无法重装：Secure Boot 已开启：请先在商家面板或固件设置里关闭 Secure Boot，再运行 [9]' uefi_fw sbon 64 '\0006\0000\0000\0000\0001'
+expect_die 'firmware: Secure Boot byte 2' "无法重装：无法确认 Secure Boot 状态（读取 $work/uefi-fw-sb2/sys/firmware/efi/efivars/$uefi_sb_name 失败）" uefi_fw sb2 64 '\0006\0000\0000\0000\0002'
+expect_die 'firmware: SecureBoot variable of 4 bytes' "无法重装：无法确认 Secure Boot 状态（读取 $work/uefi-fw-sbshort/sys/firmware/efi/efivars/$uefi_sb_name 失败）" uefi_fw sbshort 64 '\0006\0000\0000\0000'
+expect_die 'firmware: 32-bit UEFI' '无法重装：仅支持 64 位 UEFI（当前 32 位）' uefi_fw ia32 32 -
+expect_die 'firmware: fw_platform_size missing' "无法重装：无法读取 UEFI 固件位数（$work/uefi-fw-nosize/sys/firmware/efi/fw_platform_size）" uefi_fw nosize - -
+
+# ---- 3a2. EFI partition (UEFI only) ----------------------------------------------
+# uefi_esp <case>: an accepted layout (/dev/vda15 vfat on the root disk vda, Debian's stub
+# grub.cfg, grub-efi-amd64 installed); each case then breaks one thing through the uefi_* values.
+uefi_esp_fixture() {
+  use_paths "$work/uefi-esp-$1"
+  REINSTALL_ESP_DIR="$work/uefi-esp-$1/boot/efi"
+  REINSTALL_DISK=vda
+  mkdir -p "$REINSTALL_ESP_DIR/EFI/debian"
+  printf '%s\n' 'search.fs_uuid 1111-2222 root hd0,gpt1 ' "set prefix=(\$root)'/boot/grub'" 'configfile $prefix/grub.cfg' \
+    >"$REINSTALL_ESP_DIR/EFI/debian/grub.cfg"
+  uefi_esp_mount='/dev/vda15 vfat'
+  uefi_esp_parent=vda
+  uefi_esp_pkgs='grub-efi-amd64'
+  findmnt() {
+    local IFS=' '
+    [[ "$*" == "-n -o SOURCE,FSTYPE $REINSTALL_ESP_DIR" && -n "$uefi_esp_mount" ]] || return 1
+    printf '%s\n' "$uefi_esp_mount"
+  }
+  lsblk() {
+    local IFS=' '
+    [[ "$*" == "-no PKNAME ${uefi_esp_mount%% *}" ]] || return 1
+    printf '%s\n' "$uefi_esp_parent"
+  }
+  dpkg-query() {
+    local IFS=' '
+    [[ "${*:1:2}" == '-W -f=${Status}' ]] || return 1
+    if [[ " $uefi_esp_pkgs " == *" ${*: -1} "* ]]; then printf 'install ok installed'; else return 1; fi
+  }
+}
+uefi_esp() {
+  uefi_esp_fixture "$1"
+  case "$1" in
+    ok) ;;
+    unmounted) uefi_esp_mount='' ;;
+    ext4) uefi_esp_mount='/dev/vda15 ext4' ;;
+    mapper) uefi_esp_mount='/dev/mapper/x vfat' ;;
+    otherdisk) uefi_esp_mount='/dev/vdb1 vfat' uefi_esp_parent=vdb ;;
+    nocfg) rm -f -- "$REINSTALL_ESP_DIR/EFI/debian/grub.cfg" ;;
+    noconfigfile) printf '%s\n' 'search.fs_uuid 1111-2222 root hd0,gpt1' >"$REINSTALL_ESP_DIR/EFI/debian/grub.cfg" ;;
+    nopkg) uefi_esp_pkgs='' ;;
+    signed) uefi_esp_pkgs='grub-efi-amd64-signed' ;;
+  esac
+  reinstall_check_esp
+}
+expect_ok 'ESP: accepted layout' uefi_esp ok
+grep -Fxq '[INFO] EFI 分区：/dev/vda15（vfat），Debian GRUB-EFI' "$work/last.out" || fail 'ESP success not logged'
+expect_die 'ESP: not mounted' "无法重装：UEFI 机器上没有挂载 $work/uefi-esp-unmounted/boot/efi（EFI 分区），不支持" uefi_esp unmounted
+expect_die 'ESP: not FAT' "无法重装：$work/uefi-esp-ext4/boot/efi 不是 FAT 文件系统（当前 ext4），不支持" uefi_esp ext4
+expect_die 'ESP: device mapper' '无法重装：EFI 分区不是普通分区（当前 /dev/mapper/x），不支持' uefi_esp mapper
+expect_die 'ESP: on another disk' '无法重装：EFI 分区 /dev/vdb1 在 /dev/vdb 上，与根分区不在同一块盘，不支持' uefi_esp otherdisk
+expect_die 'ESP: no Debian grub.cfg' "无法重装：没有找到 Debian 的 GRUB-EFI 引导配置（$work/uefi-esp-nocfg/boot/efi/EFI/debian/grub.cfg），不支持" uefi_esp nocfg
+expect_die 'ESP: grub.cfg without configfile' "无法重装：没有找到 Debian 的 GRUB-EFI 引导配置（$work/uefi-esp-noconfigfile/boot/efi/EFI/debian/grub.cfg），不支持" uefi_esp noconfigfile
+expect_die 'ESP: no GRUB-EFI package' '无法重装：未安装 Debian 的 GRUB-EFI 软件包（grub-efi-amd64 或 grub-efi-amd64-signed），不支持' uefi_esp nopkg
+expect_ok 'ESP: only grub-efi-amd64-signed installed' uefi_esp signed
 
 # ---- 3b. tools, keyring and hostname ------------------------------------------
 
@@ -605,6 +737,25 @@ expect_ok 'hostname without a case difference' t_hostname_case_summary 'vps-test
 box_text "$work/last.out" | grep -Fxq '主机名：vps-test' || fail 'lowercase hostname line changed'
 if grep -Fq '新系统用小写' "$work/last.out"; then fail 'case note shown for a lowercase hostname'; fi
 
+# uefi_summary <firmware> <IPv6 routes without an address>
+uefi_summary() {
+  use_host
+  UI_WIDTH=200
+  REINSTALL_FIRMWARE=$1
+  REINSTALL_V6_MODE=none
+  REINSTALL_V6_ROUTES_NOADDR=$2
+  reinstall_print_summary
+}
+expect_ok 'summary: UEFI' uefi_summary uefi 0
+box_text "$work/last.out" | grep -Fxq '目标系统：Debian 13 (trixie) amd64，UEFI / GPT，无 swap' || fail 'UEFI summary target line'
+expect_ok 'summary: BIOS' uefi_summary bios 0
+box_text "$work/last.out" | grep -Fxq '目标系统：Debian 13 (trixie) amd64，BIOS / GPT，无 swap' || fail 'BIOS summary target line'
+box_text "$work/last.out" | grep -Fxq 'IPv6：不配置（当前系统没有 IPv6 默认路由；若面板分配了 IPv6，重装后需手动添加）' || fail 'IPv6 none text changed'
+expect_ok 'summary: IPv6 routes without an address' uefi_summary bios 2
+box_text "$work/last.out" | grep -Fxq 'IPv6：不配置（当前有 IPv6 默认路由但没有全局 IPv6 地址；若面板分配了 IPv6，重装后需手动添加）' ||
+  fail 'IPv6 routes-without-address summary text'
+if grep -Fq '当前系统没有 IPv6 默认路由' "$work/last.out"; then fail 'IPv6 summary claims there is no default route'; fi
+
 # ---- 4. preseed and net.env ---------------------------------------------------
 
 t_preseed() {
@@ -649,6 +800,29 @@ grep -Fxq 'd-i mirror/http/hostname string deb.debian.org' "$work/preseed.cfg" |
 [[ "$(sha256sum <"$work/preseed-dhcp.cfg" | cut -d' ' -f1)" == e6b67d1e25653a51fbcd988acdcc6bf23d341523138d5143faaaa1f354c2d90d ]] ||
   fail 'dhcp preseed differs from the snapshot'
 
+uefi_preseed() {
+  use_host
+  REINSTALL_FIRMWARE=uefi
+  reinstall_write_preseed "$work/uefi-preseed.cfg"
+}
+expect_ok 'UEFI preseed' uefi_preseed
+for uefi_line in \
+  '# Partitioning (UEFI + GPT, 300M ESP + ext4 /, no swap)' \
+  '        300 300 300 free \' \
+  '            $iflabel{ gpt } \' \
+  '            method{ efi } \' \
+  'd-i pkgsel/include string ifupdown curl ca-certificates systemd-timesyncd efibootmgr' \
+  'd-i grub-installer/bootdev string /dev/vda' \
+  'd-i grub-installer/force-efi-extra-removable boolean true'; do
+  grep -Fxq -- "$uefi_line" "$work/uefi-preseed.cfg" || fail "UEFI preseed lacks [$uefi_line]"
+done
+if grep -Fq 'biosgrub' "$work/uefi-preseed.cfg"; then fail 'UEFI preseed still has biosgrub'; fi
+if grep -Fq '$reusemethod' "$work/uefi-preseed.cfg"; then fail 'UEFI preseed reuses a partition'; fi
+grep -Fx -A 1 'd-i grub-installer/bootdev string /dev/vda' "$work/uefi-preseed.cfg" | tail -n 1 |
+  grep -Fxq 'd-i grub-installer/force-efi-extra-removable boolean true' || fail 'force-efi-extra-removable not right after bootdev'
+[[ "$(sha256sum <"$work/uefi-preseed.cfg" | cut -d' ' -f1)" == 677f20005618b5c47a027c5548013ec0783498e6a3f9087f9dd7d18be9da3e46 ]] ||
+  fail 'UEFI static preseed differs from the snapshot'
+
 t_net_env() {
   use_host
   REINSTALL_V6_EXTRA="2001:db8:1::b/64 it's-quoted"
@@ -657,7 +831,8 @@ t_net_env() {
   grep -Fxq "EXPECTED_SECTORS='83886080'" "$work/net.env" || fail 'net.env sectors'
   grep -Fxq "SELFCHECK_DELAY='0'" "$work/net.env" || fail 'net.env delay'
   grep -Fxq "IPV4_IFACE_OLD='eth0'" "$work/net.env" || fail 'net.env old iface'
-  [[ "$(grep -c '' "$work/net.env")" == 15 ]] || fail 'net.env line count'
+  [[ "$(grep -c '' "$work/net.env")" == 16 ]] || fail 'net.env line count'
+  [[ "$(tail -n 1 "$work/net.env")" == "FIRMWARE='bios'" ]] || fail 'net.env last line is not FIRMWARE=bios'
   [[ "$(sh -c '. "$1"; printf "%s|%s|%s" "$IPV6_EXTRA_ADDRS" "$IPV4_MAC" "$IPV6_MODE"' sh "$work/net.env")" == "2001:db8:1::b/64 it's-quoted|02:00:00:00:00:01|static" ]] ||
     fail 'net.env does not round-trip through sh'
   REINSTALL_TEST_MODE='selfcheck-fail'
@@ -666,6 +841,15 @@ t_net_env() {
   grep -Fxq "SELFCHECK_DELAY='120'" "$work/net-selfcheck.env" || fail 'selfcheck-fail delay'
 }
 expect_ok 'net.env quoting and selfcheck-fail values' t_net_env
+
+uefi_net_env() {
+  use_host
+  REINSTALL_FIRMWARE=uefi
+  reinstall_write_net_env "$work/uefi-net.env"
+  [[ "$(grep -c '' "$work/uefi-net.env")" == 16 ]] || fail 'UEFI net.env line count'
+  [[ "$(tail -n 1 "$work/uefi-net.env")" == "FIRMWARE='uefi'" ]] || fail 'UEFI net.env last line is not FIRMWARE=uefi'
+}
+expect_ok 'net.env FIRMWARE=uefi' uefi_net_env
 
 # ---- 5. interfaces rendering (the POSIX sh renderer embedded in late.sh) -------
 
@@ -788,6 +972,28 @@ t_custom_cfg_new() {
   reinstall_cleanup
 }
 expect_ok 'custom.cfg created by the script is removed' t_custom_cfg_new
+
+# The whole menuentry for both firmwares: UEFI only adds insmod all_video as its first line.
+uefi_custom_cfg() {
+  use_paths "$work/uefi-cfg-$1"
+  REINSTALL_FIRMWARE=$1
+  reinstall_write_custom_cfg 1111-2222 /404-reinstall ext2
+  cat -- "$REINSTALL_CUSTOM_CFG" >"$work/uefi-cfg-$1.out"
+}
+uefi_cfg_body=$(cat <<'EOF'
+  insmod part_gpt; insmod part_msdos; insmod ext2
+  search --no-floppy --fs-uuid --set=root 1111-2222
+  linux /404-reinstall/linux auto=true priority=critical lowmem/low=1 net.ifnames=0 biosdevname=0 language=en country=US locale=en_US.UTF-8 keymap=us
+  initrd /404-reinstall/initrd.gz
+}
+### END 404-reinstall ###
+EOF
+)
+uefi_cfg_head=$'### BEGIN 404-reinstall ###\nmenuentry \'404-reinstall Debian 13 installer\' --id reinstall-debian13 {'
+expect_ok 'custom.cfg on BIOS' uefi_custom_cfg bios
+[[ "$(cat "$work/uefi-cfg-bios.out")" == "$uefi_cfg_head"$'\n'"$uefi_cfg_body" ]] || fail "BIOS custom.cfg changed: $(cat "$work/uefi-cfg-bios.out")"
+expect_ok 'custom.cfg on UEFI' uefi_custom_cfg uefi
+[[ "$(cat "$work/uefi-cfg-uefi.out")" == "$uefi_cfg_head"$'\n  insmod all_video\n'"$uefi_cfg_body" ]] || fail "UEFI custom.cfg: $(cat "$work/uefi-cfg-uefi.out")"
 
 t_leftover_signals() {
   use_paths "$work/leftover"
@@ -1247,6 +1453,60 @@ for v6_sh in "${v6_shells[@]}"; do
   for d in default all eth1; do [[ "$(cat "$conf/$d/disable_ipv6")" == 1 ]] || fail "$v6_sh: $d/disable_ipv6 not written after a failure"; done
 done
 
+# early.sh check: the installer must boot in the firmware mode recorded in net.env. The generated
+# early.sh runs against a fake root (every /sys path and net.env redirected), with reboot and
+# sleep replaced; abort_and_reboot then ends with exit 1.
+awk '
+  /^    check\)$/ {c=NR}
+  c && !s && /sectors mismatch/ {s=NR}
+  c && !f && /firmware mismatch: expected uefi/ {f=NR}
+  c && !n && /IPv4 MAC \$IPV4_MAC not found/ {n=NR}
+  END {exit !(c && s && f && n && c < s && s < f && f < n)}
+' "$gen/early.sh" || fail 'early.sh check: firmware check not between the disk and NIC checks'
+uefi_early_bin="$work/uefi-early-bin"
+mkdir -p "$uefi_early_bin"
+printf '#!/bin/sh\nexit 0\n' >"$uefi_early_bin/reboot"
+printf '#!/bin/sh\nexit 0\n' >"$uefi_early_bin/sleep"
+chmod +x "$uefi_early_bin/reboot" "$uefi_early_bin/sleep"
+uefi_early_env() {
+  use_host
+  REINSTALL_V6_MODE=none REINSTALL_V6_ADDR='' REINSTALL_V6_GW='' REINSTALL_V6_MAC='' REINSTALL_V6_IFACE=''
+  REINSTALL_FIRMWARE=$1
+  reinstall_write_net_env "$2"
+}
+# uefi_early_run <FIRMWARE in net.env> <installer has /sys/firmware/efi: yes|no>
+uefi_early_run() {
+  local root="$work/uefi-early-$1-$2"
+  rm -rf -- "$root"
+  mkdir -p "$root/sys/block/vda" "$root/sys/class/net/eth0"
+  printf '83886080\n' >"$root/sys/block/vda/size"
+  printf '02:00:00:00:00:01\n' >"$root/sys/class/net/eth0/address"
+  if [[ "$2" == yes ]]; then mkdir -p "$root/sys/firmware/efi"; fi
+  expect_ok "early.sh check net.env ($1)" uefi_early_env "$1" "$root/net.env"
+  sed -E "s#([ \"])/sys/#\\1$root/sys/#g; s#/404/net\\.env#$root/net.env#" "$gen/early.sh" >"$root/early.sh"
+  grep -Fq "[ ! -d $root/sys/firmware/efi ]" "$root/early.sh" || fail 'early.sh firmware path not redirected'
+  set +e
+  uefi_early_out=$(PATH="$uefi_early_bin:$fake:$PATH" FAKE_SYSLOG="$work/syslog" sh "$root/early.sh" check 2>&1)
+  uefi_early_rc=$?
+  set -e
+}
+uefi_early_run uefi no
+(( uefi_early_rc != 0 )) || fail 'early.sh check: UEFI expected, BIOS booted, but no abort'
+grep -Fxq '404-reinstall: SELFCHECK FAILED: firmware mismatch: expected uefi, installer booted in BIOS mode - rebooting without touching disk' <<<"$uefi_early_out" ||
+  fail "early.sh check uefi/no: $uefi_early_out"
+uefi_early_run bios yes
+(( uefi_early_rc != 0 )) || fail 'early.sh check: BIOS expected, UEFI booted, but no abort'
+grep -Fxq '404-reinstall: SELFCHECK FAILED: firmware mismatch: expected bios, installer booted in UEFI mode - rebooting without touching disk' <<<"$uefi_early_out" ||
+  fail "early.sh check bios/yes: $uefi_early_out"
+uefi_early_run uefi yes
+(( uefi_early_rc == 0 )) || fail "early.sh check uefi/yes failed: $uefi_early_out"
+[[ "$uefi_early_out" == '404-reinstall: selfcheck OK: disk=vda sectors=83886080 v4_if=eth0 v6_if=none firmware=uefi' ]] ||
+  fail "early.sh check uefi/yes: $uefi_early_out"
+uefi_early_run bios no
+(( uefi_early_rc == 0 )) || fail "early.sh check bios/no failed: $uefi_early_out"
+[[ "$uefi_early_out" == '404-reinstall: selfcheck OK: disk=vda sectors=83886080 v4_if=eth0 v6_if=none firmware=bios' ]] ||
+  fail "early.sh check bios/no: $uefi_early_out"
+
 # ---- late.sh: dhcpcd noarp for a DHCP IPv4 ----------------------------------------
 # ensure_dhcpcd_noarp, cut from the generated late.sh, under set -eu with sh and dash and a
 # temporary directory as the root.
@@ -1662,6 +1922,27 @@ if grep -Fq '粘贴' "$work/last.out" || [[ -s "$work/paste.prompts" ]]; then fa
 expect_ok 'preflight without a usable key: paste after the checks' t_preflight "$work/ak-command" "$paste_pub" y
 awk '/check identity/ {i=NR} /本机 root 没有可用的 SSH 公钥/ {p=NR} /重装环境检查全部通过/ {d=NR} END {exit !(i && p && d && i < p && p < d)}' "$work/last.out" ||
   fail 'paste not between the identity check and the end of the preflight'
+
+# uefi_preflight <firmware>: every check is a stub; firmware sets REINSTALL_FIRMWARE.
+uefi_preflight() {
+  local check
+  unset VPS_INIT_REINSTALL_TEST VPS_INIT_REINSTALL_KEYS_FILE
+  REINSTALL_AUTHORIZED_KEYS="$work/ak-mixed"
+  for check in leftover system virt memory disk grub esp kexec tools boot_space ipv4 ipv6 installer_mirror identity; do
+    eval "reinstall_check_$check() { log 'check $check'; }"
+  done
+  eval "reinstall_check_firmware() { REINSTALL_FIRMWARE=$1; log 'check firmware'; }"
+  reinstall_fail() { [[ "$*" == '必须以 root 身份运行' ]] || die "无法重装：$*"; }
+  REPLIES=()
+  paste_fakes
+  reinstall_preflight
+}
+expect_ok 'preflight on BIOS skips the ESP check' uefi_preflight bios
+grep -Fq 'check kexec' "$work/last.out" || fail 'BIOS preflight did not run'
+if grep -Fq 'check esp' "$work/last.out"; then fail 'BIOS preflight ran the ESP check'; fi
+expect_ok 'preflight on UEFI runs the ESP check after GRUB' uefi_preflight uefi
+awk '/check grub/ {g=NR} /check esp/ {e=NR} /check kexec/ {k=NR} END {exit !(g && e && k && g < e && e < k)}' "$work/last.out" ||
+  fail 'UEFI preflight: ESP check not between the GRUB and kexec checks'
 
 # ---- installer mirror over IPv4 (read-only preflight check) ----------------------
 # MIRROR_REPLIES holds one "rc|stderr|-w line" per curl call, in order. curl runs inside a command
