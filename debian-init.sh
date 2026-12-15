@@ -7291,6 +7291,7 @@ reinstall_check_grub() {
 # 不读写固件启动项（NVRAM）：一次性启动仍由 /boot/grub/custom.cfg + grub-reboot 完成。
 reinstall_check_esp() {
   local line src fstype edisk pkg ok=false cfg="$REINSTALL_ESP_DIR/EFI/debian/grub.cfg"
+  local efi_bin="$REINSTALL_ESP_DIR/EFI/debian/grubx64.efi"
   line=$(findmnt -n -o SOURCE,FSTYPE "$REINSTALL_ESP_DIR" 2>/dev/null || true)
   [[ -n "$line" ]] || reinstall_fail "UEFI 机器上没有挂载 $REINSTALL_ESP_DIR（EFI 分区），不支持"
   IFS=$' \t' read -r src fstype <<<"$line"
@@ -7301,8 +7302,16 @@ reinstall_check_esp() {
   edisk=$(lsblk -no PKNAME "$src" 2>/dev/null | head -n 1 || true)
   [[ "$edisk" == "$REINSTALL_DISK" ]] ||
     reinstall_fail "EFI 分区 $src 在 /dev/$edisk 上，与根分区不在同一块盘，不支持"
-  if [[ ! -r "$cfg" ]] || ! grep -Eq '^[[:space:]]*configfile[[:space:]]' "$cfg"; then
-    reinstall_fail "没有找到 Debian 的 GRUB-EFI 引导配置（$cfg），不支持"
+  # Two layouts. Signed (vendor images): EFI/debian/grub.cfg is a stub that must hand over with
+  # configfile. Unsigned grub-efi-amd64 (what [9] installs itself): no stub, the GRUB prefix is
+  # compiled into EFI/debian/grubx64.efi, so that file and the package must be there.
+  if [[ -e "$cfg" ]]; then
+    if [[ ! -r "$cfg" ]] || ! grep -Eq '^[[:space:]]*configfile[[:space:]]' "$cfg"; then
+      reinstall_fail "没有找到 Debian 的 GRUB-EFI 引导配置（$cfg），不支持"
+    fi
+  elif [[ ! -f "$efi_bin" ]] ||
+    [[ "$(dpkg-query -W -f='${Status}' grub-efi-amd64 2>/dev/null || true)" != 'install ok installed' ]]; then
+    reinstall_fail "EFI 分区上既没有 Debian 的 GRUB-EFI 引导配置（$cfg），也没有 grub-efi-amd64 安装的 $efi_bin，不支持"
   fi
   for pkg in grub-efi-amd64 grub-efi-amd64-signed; do
     if [[ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)" == 'install ok installed' ]]; then

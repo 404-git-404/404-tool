@@ -596,6 +596,23 @@ uefi_esp() {
     mapper) uefi_esp_mount='/dev/mapper/x vfat' ;;
     otherdisk) uefi_esp_mount='/dev/vdb1 vfat' uefi_esp_parent=vdb ;;
     nocfg) rm -f -- "$REINSTALL_ESP_DIR/EFI/debian/grub.cfg" ;;
+    # The layout [9] itself installs (unsigned grub-efi-amd64): no grub.cfg stub, grubx64.efi has
+    # the GRUB prefix compiled in, plus the removable-path copy.
+    nostub)
+      rm -f -- "$REINSTALL_ESP_DIR/EFI/debian/grub.cfg"
+      mkdir -p "$REINSTALL_ESP_DIR/EFI/BOOT"
+      : >"$REINSTALL_ESP_DIR/EFI/debian/grubx64.efi"
+      : >"$REINSTALL_ESP_DIR/EFI/BOOT/BOOTX64.EFI"
+      ;;
+    nostub-signed)
+      rm -f -- "$REINSTALL_ESP_DIR/EFI/debian/grub.cfg"
+      : >"$REINSTALL_ESP_DIR/EFI/debian/grubx64.efi"
+      uefi_esp_pkgs='grub-efi-amd64-signed'
+      ;;
+    nostub-dir)
+      rm -f -- "$REINSTALL_ESP_DIR/EFI/debian/grub.cfg"
+      mkdir -p "$REINSTALL_ESP_DIR/EFI/debian/grubx64.efi"
+      ;;
     noconfigfile) printf '%s\n' 'search.fs_uuid 1111-2222 root hd0,gpt1' >"$REINSTALL_ESP_DIR/EFI/debian/grub.cfg" ;;
     nopkg) uefi_esp_pkgs='' ;;
     signed) uefi_esp_pkgs='grub-efi-amd64-signed' ;;
@@ -608,7 +625,14 @@ expect_die 'ESP: not mounted' "无法重装：UEFI 机器上没有挂载 $work/u
 expect_die 'ESP: not FAT' "无法重装：$work/uefi-esp-ext4/boot/efi 不是 FAT 文件系统（当前 ext4），不支持" uefi_esp ext4
 expect_die 'ESP: device mapper' '无法重装：EFI 分区不是普通分区（当前 /dev/mapper/x），不支持' uefi_esp mapper
 expect_die 'ESP: on another disk' '无法重装：EFI 分区 /dev/vdb1 在 /dev/vdb 上，与根分区不在同一块盘，不支持' uefi_esp otherdisk
-expect_die 'ESP: no Debian grub.cfg' "无法重装：没有找到 Debian 的 GRUB-EFI 引导配置（$work/uefi-esp-nocfg/boot/efi/EFI/debian/grub.cfg），不支持" uefi_esp nocfg
+uefi_esp_nostub_msg() {
+  printf '无法重装：EFI 分区上既没有 Debian 的 GRUB-EFI 引导配置（%s/uefi-esp-%s/boot/efi/EFI/debian/grub.cfg），也没有 grub-efi-amd64 安装的 %s/uefi-esp-%s/boot/efi/EFI/debian/grubx64.efi，不支持' "$work" "$1" "$work" "$1"
+}
+expect_ok 'ESP: layout installed by [9] (no grub.cfg, unsigned grub-efi-amd64)' uefi_esp nostub
+grep -Fxq '[INFO] EFI 分区：/dev/vda15（vfat），Debian GRUB-EFI' "$work/last.out" || fail 'ESP without grub.cfg: success not logged'
+expect_die 'ESP: no grub.cfg and no grubx64.efi' "$(uefi_esp_nostub_msg nocfg)" uefi_esp nocfg
+expect_die 'ESP: no grub.cfg, grubx64.efi but only grub-efi-amd64-signed' "$(uefi_esp_nostub_msg nostub-signed)" uefi_esp nostub-signed
+expect_die 'ESP: no grub.cfg, grubx64.efi is a directory' "$(uefi_esp_nostub_msg nostub-dir)" uefi_esp nostub-dir
 expect_die 'ESP: grub.cfg without configfile' "无法重装：没有找到 Debian 的 GRUB-EFI 引导配置（$work/uefi-esp-noconfigfile/boot/efi/EFI/debian/grub.cfg），不支持" uefi_esp noconfigfile
 expect_die 'ESP: no GRUB-EFI package' '无法重装：未安装 Debian 的 GRUB-EFI 软件包（grub-efi-amd64 或 grub-efi-amd64-signed），不支持' uefi_esp nopkg
 expect_ok 'ESP: only grub-efi-amd64-signed installed' uefi_esp signed
