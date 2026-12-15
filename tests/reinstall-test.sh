@@ -304,8 +304,9 @@ t_disk_ok() {
   lsblk() {
     local IFS=' '
     case "$*" in
-      '-no PKNAME /dev/vda2'|'-no PKNAME /dev/vda1') echo vda ;;
-      '-no PKNAME /dev/vdb1') echo vdb ;;
+      '-no PKNAME /dev/vda2') printf 'vda\nvda2\nvda2\n' ;;
+      '-ndo PKNAME /dev/vda1') echo vda ;;
+      '-ndo PKNAME /dev/vdb1') echo vdb ;;
       '-ndo SIZE /dev/vda') echo ' 40G' ;;
       *) return 1 ;;
     esac
@@ -335,15 +336,20 @@ expect_die 'disk smaller than 4 GiB' '无法重装：目标盘 /dev/vda 小于 4
 
 lvm_disk() {
   local lvm_case=$1 lvm_root=/dev/mapper/debian-root lvm_type=lvm lvm_disk_name=sda lvm_boot=/dev/sda1
-  local lvm_chain=$'debian-root lvm\nsda5 part\nsda disk' lvm_vg='  debian  ' lvm_pvs='  /dev/sda5 debian  '
+  local lvm_chain=$'debian-root lvm\nsda5 part\nsda disk' lvm_vg='  debian' lvm_pvs='  /dev/sda5  debian'
+  local lvm_mapper=debian-root lvm_expected_vg=debian
   use_paths "$work/lvm-$lvm_case"
   case "$lvm_case" in
     single) ;;
     twin) make_block sdb 83886080 ;;
-    nvme)
+    nvme|no-dm-name)
       lvm_root=/dev/dm-0 lvm_disk_name=nvme0n1 lvm_boot=/dev/nvme0n1p1
       lvm_chain=$'debian-root lvm\nnvme0n1p3 part\nnvme0n1 disk'
       lvm_pvs='/dev/nvme0n1p3 debian' ;;
+    hyphen)
+      lvm_mapper=my--vg-root--lv lvm_root=/dev/mapper/my--vg-root--lv
+      lvm_chain=$'my--vg-root--lv lvm\nsda5 part\nsda disk'
+      lvm_vg='  my-vg' lvm_expected_vg=my-vg lvm_pvs='  /dev/sda5  my-vg' ;;
     whole)
       lvm_disk_name=vdb lvm_boot=''
       lvm_chain=$'debian-root lvm\nvdb disk'
@@ -358,11 +364,16 @@ lvm_disk() {
     md) lvm_root=/dev/md0 ;;
     non-lvm) lvm_type=crypt ;;
     no-chain) lvm_chain='' ;;
-    chain-error|no-lvs|no-pvs|pvs-error) ;;
+    type-error|chain-error|no-lvs|no-pvs|pvs-error|pv-error|pv-no-disk) ;;
     no-vg) lvm_vg='   ' ;;
-    unknown-pv) lvm_pvs+=$'\n/dev/unknown debian' ;;
+    empty-pvs) lvm_pvs='' ;;
+    missing-root-vg) lvm_pvs='  /dev/sda6  data' ;;
+    root-vg-elsewhere) lvm_pvs=$'  /dev/sda6  data\n  /dev/sdb1  debian' ;;
+    unknown-pv) lvm_pvs='  [unknown]  debian' ;;
     root-split) lvm_pvs+=$'\n/dev/sdb1 debian' ;;
     data-split) lvm_pvs+=$'\n/dev/sdb1 data\n/dev/sda6 data' ;;
+    crypt-split) lvm_pvs+=$'\n/dev/mapper/crypt-a data\n/dev/sdb1 data' ;;
+    raid-split) lvm_pvs+=$'\n/dev/md0 data' ;;
     boot-other) lvm_boot=/dev/sdb1 ;;
     boot-lvm) lvm_boot=/dev/mapper/debian-boot ;;
     *) fail "unknown LVM case: $lvm_case" ;;
@@ -378,20 +389,31 @@ lvm_disk() {
   lsblk() {
     local IFS=' '
     case "$*" in
-      "-no TYPE $lvm_root") echo "$lvm_type" ;;
+      *' [unknown]') return 1 ;;
+      "-ndo TYPE $lvm_root") [[ "$lvm_case" != type-error ]] || return 1; echo "$lvm_type" ;;
+      '-ndo NAME /dev/dm-0') [[ "$lvm_case" != no-dm-name ]] || return 1; echo "$lvm_mapper" ;;
       "-rn --inverse -o NAME,TYPE $lvm_root") echo "$lvm_chain"; [[ "$lvm_case" != chain-error ]] ;;
-      '-ndo TYPE /dev/vdb') echo disk ;;
-      '-ndo TYPE /dev/'*) echo part ;;
-      '-no PKNAME /dev/sda'[156]) echo sda ;;
-      '-no PKNAME /dev/sdb1') echo sdb ;;
-      '-no PKNAME /dev/nvme0n1p'[13]) echo nvme0n1 ;;
+      '-rn --inverse -o NAME,TYPE /dev/sda5')
+        echo 'sda5 part'
+        if [[ "$lvm_case" != pv-no-disk ]]; then echo 'sda disk'; fi
+        [[ "$lvm_case" != pv-error ]] ;;
+      '-rn --inverse -o NAME,TYPE /dev/sda6') printf 'sda6 part\nsda disk\n' ;;
+      '-rn --inverse -o NAME,TYPE /dev/sdb1') printf 'sdb1 part\nsdb disk\n' ;;
+      '-rn --inverse -o NAME,TYPE /dev/nvme0n1p3') printf 'nvme0n1p3 part\nnvme0n1 disk\n' ;;
+      '-rn --inverse -o NAME,TYPE /dev/vdb') echo 'vdb disk' ;;
+      '-rn --inverse -o NAME,TYPE /dev/mapper/crypt-a') printf 'crypt-a crypt\nsda6 part\nsda disk\n' ;;
+      '-rn --inverse -o NAME,TYPE /dev/md0') printf 'md0 raid1\nsda6 part\nsda disk\nsdb1 part\nsdb disk\n' ;;
+      '-ndo PKNAME /dev/sda1') echo sda ;;
+      '-ndo PKNAME /dev/sdb1') echo sdb ;;
+      '-ndo PKNAME /dev/nvme0n1p1') echo nvme0n1 ;;
       "-ndo SIZE /dev/$lvm_disk_name") echo ' 40G' ;;
       *) return 1 ;;
     esac
   }
   lvs() {
     local IFS=' '
-    [[ "${LVM_SUPPRESS_FD_WARNINGS:-}" == 1 && "$*" == "--noheadings -o vg_name $lvm_root" ]] || return 1
+    [[ "${4:-}" != /dev/dm-* ]] || return 5
+    [[ "${LVM_SUPPRESS_FD_WARNINGS:-}" == 1 && "$*" == "--noheadings -o vg_name /dev/mapper/$lvm_mapper" ]] || return 1
     echo "$lvm_vg"
   }
   pvs() {
@@ -402,18 +424,19 @@ lvm_disk() {
   }
   if [[ "$lvm_case" == no-lvs || "$lvm_case" == no-pvs ]]; then
     unset -f "${lvm_case#no-}"
-    ln -s "$(command -v head)" "$REINSTALL_SYS_ROOT/head"
     # shellcheck disable=SC2123 # Hide any real LVM tools.
     PATH="$REINSTALL_SYS_ROOT"
   fi
   reinstall_check_disk
-  [[ "$REINSTALL_DISK" == "$lvm_disk_name" && "$REINSTALL_ROOT_VG" == debian && "$REINSTALL_DISK_SIZE" == 40G ]] ||
+  [[ "$REINSTALL_DISK" == "$lvm_disk_name" && "$REINSTALL_ROOT_VG" == "$lvm_expected_vg" && "$REINSTALL_DISK_SIZE" == 40G ]] ||
     fail "LVM: $REINSTALL_DISK $REINSTALL_ROOT_VG $REINSTALL_DISK_SIZE"
 }
 expect_ok 'single-disk LVM ignores equal-size dm-0' lvm_disk single
 grep -Fq '根分区在 LVM 上：卷组 debian，所在盘 /dev/sda' "$work/last.out" || fail 'missing LVM disk log'
 expect_die 'LVM with a second equal-size disk' '与目标盘 /dev/sda 扇区数（83886080）相同的块设备有 2 块，要求恰好 1 块' lvm_disk twin
-expect_ok 'dm-N root on NVMe' lvm_disk nvme
+expect_ok 'dm-N root on NVMe resolved to mapper path for lvs' lvm_disk nvme
+expect_die 'missing mapper name' '无法确认根分区 /dev/dm-0 所在的卷组' lvm_disk no-dm-name
+expect_ok 'hyphens in VG and LV names' lvm_disk hyphen
 expect_ok 'whole-disk PV without a partition in the chain' lvm_disk whole
 expect_ok 'deduplicate disks and ignore unrelated VGs and unassigned PVs' lvm_disk repeated
 expect_die 'encrypted PV' '根分区所在的设备链里有 crypt（locked），只支持单盘 LVM，不支持加密、软 RAID 等' lvm_disk crypt
@@ -422,15 +445,23 @@ expect_die 'multi-disk LV' '根分区所在的 LVM 逻辑卷用到了 2 块盘�
 expect_die 'unsupported disk' '根分区所在的盘 /dev/xvda 不是支持的磁盘类型' lvm_disk unsupported
 expect_die 'md root' '根分区设备不支持（当前 /dev/md0，只支持普通分区和单盘 LVM）' lvm_disk md
 expect_die 'non-LVM mapper' '根分区 /dev/mapper/debian-root 不是 LVM 逻辑卷（类型 crypt），不支持' lvm_disk non-lvm
+expect_die 'unknown root type' '根分区 /dev/mapper/debian-root 不是 LVM 逻辑卷（类型 未知），不支持' lvm_disk type-error
 expect_die 'empty device chain' '无法读取根分区 /dev/mapper/debian-root 的设备链' lvm_disk no-chain
 expect_die 'failed lsblk with partial output' '无法读取根分区 /dev/mapper/debian-root 的设备链' lvm_disk chain-error
 expect_die 'missing lvs' '缺少 LVM 工具（lvs/pvs），无法确认卷组' lvm_disk no-lvs
 expect_die 'missing pvs' '缺少 LVM 工具（lvs/pvs），无法确认卷组' lvm_disk no-pvs
 expect_die 'blank VG' '无法确认根分区 /dev/mapper/debian-root 所在的卷组' lvm_disk no-vg
 expect_die 'failed pvs with partial output' '无法读取 LVM 物理卷列表' lvm_disk pvs-error
-expect_die 'unresolved PV' '无法确认物理卷 /dev/unknown 所在的盘' lvm_disk unknown-pv
+expect_die 'empty pvs output' '无法读取 LVM 物理卷列表' lvm_disk empty-pvs
+expect_die 'pvs missing root VG' '无法读取 LVM 物理卷列表' lvm_disk missing-root-vg
+expect_die 'root VG only on another disk' '无法读取 LVM 物理卷列表' lvm_disk root-vg-elsewhere
+expect_die 'missing PV' '无法确认物理卷 [unknown] 所在的盘' lvm_disk unknown-pv
+expect_die 'PV chain without a disk' '无法确认物理卷 /dev/sda5 所在的盘' lvm_disk pv-no-disk
+expect_die 'failed PV lookup with partial output' '无法确认物理卷 /dev/sda5 所在的盘' lvm_disk pv-error
 expect_die 'root VG spans disks' '卷组 debian 有物理卷在 /dev/sda 以外（/dev/sdb1 在 /dev/sdb 上），重装会破坏它，不支持' lvm_disk root-split
 expect_die 'other VG spans disks, foreign PV listed first' '卷组 data 有物理卷在 /dev/sda 以外（/dev/sdb1 在 /dev/sdb 上），重装会破坏它，不支持' lvm_disk data-split
+expect_die 'other VG spans encrypted local PV and foreign PV' '卷组 data 有物理卷在 /dev/sda 以外（/dev/sdb1 在 /dev/sdb 上），重装会破坏它，不支持' lvm_disk crypt-split
+expect_die 'single RAID PV spans two disks' '卷组 data 有物理卷在 /dev/sda 以外（/dev/md0 在 /dev/sdb 上），重装会破坏它，不支持' lvm_disk raid-split
 expect_die 'LVM with /boot on another disk' '/boot 在 /dev/sdb1（/dev/sdb）上，与根分区不在同一块盘，不支持' lvm_disk boot-other
 expect_die 'separate LVM /boot' '/boot 不是普通分区（当前 /dev/mapper/debian-boot），不支持' lvm_disk boot-lvm
 

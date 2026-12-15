@@ -7137,26 +7137,30 @@ reinstall_is_plain_partition() {
 
 # lsblk 只列出根逻辑卷用到的盘。还要检查整块目标盘涉及的所有卷组。
 reinstall_check_lvm_groups() {
-  local disk=$1 rows pv vg type other
-  local -A on_disk=() outside=()
-  on_disk[$REINSTALL_ROOT_VG]=1
+  local disk=$1 rows pv vg chain type other
+  local -A on_disk=() outside=() pv_disks=()
   rows=$(LVM_SUPPRESS_FD_WARNINGS=1 pvs --noheadings -o pv_name,vg_name 2>/dev/null) ||
     reinstall_fail '无法读取 LVM 物理卷列表'
+  [[ -n "$rows" ]] || reinstall_fail '无法读取 LVM 物理卷列表'
   while IFS=$' \t' read -r pv vg; do
     [[ -n "$vg" ]] || continue
-    type=$(lsblk -ndo TYPE "$pv" 2>/dev/null) || type=''
-    if [[ "$type" == disk ]]; then
-      other=${pv#/dev/}
-    else
-      other=$(lsblk -no PKNAME "$pv" 2>/dev/null | head -n 1) || other=''
-    fi
-    [[ -n "$other" ]] || reinstall_fail "无法确认物理卷 $pv 所在的盘"
-    if [[ "$other" == "$disk" ]]; then
-      on_disk[$vg]=1
-    else
-      outside[$vg]="$pv 在 /dev/$other 上"
-    fi
+    # 物理卷可能位于加密层或 RAID 上，直接父设备未必是整盘。
+    chain=$(lsblk -rn --inverse -o NAME,TYPE "$pv" 2>/dev/null) ||
+      reinstall_fail "无法确认物理卷 $pv 所在的盘"
+    pv_disks=()
+    while IFS=$' \t' read -r other type; do
+      if [[ "$type" == disk ]]; then pv_disks[$other]=1; fi
+    done <<<"$chain"
+    (( ${#pv_disks[@]} > 0 )) || reinstall_fail "无法确认物理卷 $pv 所在的盘"
+    for other in "${!pv_disks[@]}"; do
+      if [[ "$other" == "$disk" ]]; then
+        on_disk[$vg]=1
+      else
+        outside[$vg]="$pv 在 /dev/$other 上"
+      fi
+    done
   done <<<"$rows"
+  [[ -n "${on_disk[$REINSTALL_ROOT_VG]:-}" ]] || reinstall_fail '无法读取 LVM 物理卷列表'
   # 同一卷组在其他盘上的物理卷可能先列出。
   for vg in "${!on_disk[@]}"; do
     if [[ -n "${outside[$vg]:-}" ]]; then
@@ -7166,10 +7170,10 @@ reinstall_check_lvm_groups() {
 }
 
 reinstall_resolve_lvm_disk() {
-  local root_src=$1 type chain name disk vg
+  local root_src=$1 type chain name disk vg lv_dev=$1
   local -A seen=()
   local -a disks=()
-  type=$(lsblk -no TYPE "$root_src" 2>/dev/null | head -n 1) || type=''
+  type=$(lsblk -ndo TYPE "$root_src" 2>/dev/null) || type=''
   [[ "$type" == lvm ]] || reinstall_fail "根分区 $root_src 不是 LVM 逻辑卷（类型 ${type:-未知}），不支持"
   chain=$(lsblk -rn --inverse -o NAME,TYPE "$root_src" 2>/dev/null) || chain=''
   [[ -n "$chain" ]] || reinstall_fail "无法读取根分区 $root_src 的设备链"
@@ -7194,7 +7198,13 @@ reinstall_resolve_lvm_disk() {
   if ! command -v lvs >/dev/null 2>&1 || ! command -v pvs >/dev/null 2>&1; then
     reinstall_fail '缺少 LVM 工具（lvs/pvs），无法确认卷组'
   fi
-  vg=$(LVM_SUPPRESS_FD_WARNINGS=1 lvs --noheadings -o vg_name "$root_src" 2>/dev/null) || vg=''
+  # lvs 会把 /dev/dm-N 当作卷组名，需传入对应的 mapper 路径。
+  if [[ "$root_src" == /dev/dm-* ]]; then
+    name=$(lsblk -ndo NAME "$root_src" 2>/dev/null) || name=''
+    [[ -n "$name" ]] || reinstall_fail "无法确认根分区 $root_src 所在的卷组"
+    lv_dev="/dev/mapper/$name"
+  fi
+  vg=$(LVM_SUPPRESS_FD_WARNINGS=1 lvs --noheadings -o vg_name "$lv_dev" 2>/dev/null) || vg=''
   IFS=$' \t' read -r REINSTALL_ROOT_VG <<<"$vg"
   [[ -n "$REINSTALL_ROOT_VG" ]] || reinstall_fail "无法确认根分区 $root_src 所在的卷组"
   reinstall_check_lvm_groups "$disk"
@@ -7207,7 +7217,7 @@ reinstall_check_boot_disk() {
   src=$(findmnt -n -o SOURCE /boot 2>/dev/null || true)
   [[ -n "$src" ]] || return 0
   reinstall_is_plain_partition "$src" || reinstall_fail "/boot 不是普通分区（当前 $src），不支持"
-  bdisk=$(lsblk -no PKNAME "$src" 2>/dev/null | head -n 1) || bdisk=''
+  bdisk=$(lsblk -ndo PKNAME "$src" 2>/dev/null) || bdisk=''
   [[ "$bdisk" == "$REINSTALL_DISK" ]] || reinstall_fail "/boot 在 $src（/dev/$bdisk）上，与根分区不在同一块盘，不支持"
 }
 
