@@ -543,7 +543,8 @@ uefi_fw() {
   printf 'firmware=%s\n' "$REINSTALL_FIRMWARE"
 }
 expect_ok 'firmware: no firmware/efi is BIOS' uefi_fw bios none -
-grep -Fxq 'firmware=bios' "$work/last.out" && grep -Fxq '[INFO] 固件：BIOS' "$work/last.out" || fail 'BIOS firmware not detected'
+grep -Fxq 'firmware=bios' "$work/last.out" || fail 'BIOS firmware not detected'
+grep -Fxq '[INFO] 固件：BIOS' "$work/last.out" || fail 'BIOS firmware not logged'
 expect_ok 'firmware: UEFI without a SecureBoot variable' uefi_fw nosb 64 -
 grep -Fxq 'firmware=uefi' "$work/last.out" || fail 'UEFI without SecureBoot variable not accepted'
 grep -Fxq '[INFO] 固件没有 Secure Boot 变量，按未开启处理' "$work/last.out" || fail 'missing SecureBoot variable not logged'
