@@ -467,7 +467,7 @@ usage() {
   bash debian-init.sh [选项]
 
 交互菜单：1 快速初始化、2 自定义初始化、3 SmartDNS、4 安装/升级 sing-box、5 Fail2ban、6 系统更新、7 清理、8 安全加固、9 重装为官方 Debian 13（会清空整机）、0 退出。
-选项 9 只能从菜单进入：仅 KVM + BIOS + amd64，保留当前 IPv4/IPv6 和 root 公钥，两次确认后下载校验官方安装器并重启。
+选项 9 只能从菜单进入：仅 KVM + amd64（BIOS 或 UEFI，UEFI 需关闭 Secure Boot），保留当前 IPv4/IPv6 和 root 公钥，两次确认后下载校验官方安装器并重启。
 选项 4 安装或升级 sing-box，配置通过检查后才重启；完整初始化只安装 sing-box，不创建节点。
 
 默认流程：
@@ -6814,7 +6814,7 @@ run_system_cleanup() {
 }
 
 # ==============================================================================
-# 菜单 [9]：重装为官方 Debian 13（trixie）amd64，仅 KVM + BIOS，GPT 分区，无 swap。
+# 菜单 [9]：重装为官方 Debian 13（trixie）amd64，仅 KVM（BIOS 或 64 位 UEFI，不支持 Secure Boot），GPT 分区，无 swap。
 # 只能从菜单进入，没有命令行参数。
 #
 # 测试专用开关：只读环境变量 VPS_INIT_REINSTALL_TEST（不写进 --help 和 README）
@@ -6848,6 +6848,7 @@ REINSTALL_BOOT_TMP_DIR='/boot/404-reinstall.tmp'
 REINSTALL_GRUB_CFG='/boot/grub/grub.cfg'
 REINSTALL_CUSTOM_CFG='/boot/grub/custom.cfg'
 REINSTALL_CUSTOM_BAK='/boot/grub/custom.cfg.404bak'
+REINSTALL_ESP_DIR='/boot/efi'
 REINSTALL_KEXEC_DEFAULT='/etc/default/kexec'
 REINSTALL_AUTHORIZED_KEYS=$AUTHORIZED_KEYS
 
@@ -6860,6 +6861,7 @@ REINSTALL_HOST=''
 REINSTALL_NEW_HOST=''
 REINSTALL_HOST_VALID=true
 REINSTALL_NEED_GPGV=false
+REINSTALL_FIRMWARE='bios'
 REINSTALL_DISK=''
 REINSTALL_ROOT_VG=''
 REINSTALL_DISK_SECTORS=0
@@ -6878,6 +6880,8 @@ REINSTALL_V6_ADDR=''
 REINSTALL_V6_GW=''
 REINSTALL_V6_EXTRA=''
 REINSTALL_V6_MAC=''
+# Number of IPv6 default routes found while their NICs had no global IPv6 address (mode stays none).
+REINSTALL_V6_ROUTES_NOADDR=0
 REINSTALL_KEYS_DISCARDED=0
 # Set by reinstall_check_keys when no usable key exists; the key is then pasted after all
 # read-only checks. REINSTALL_KEY_PASTED_INDEX is the REINSTALL_KEYS index of that key (-1: none).
@@ -7095,9 +7099,30 @@ reinstall_check_virt() {
   [[ ! -e /proc/vz ]] || reinstall_fail '不支持 OpenVZ 环境（检测到 /proc/vz）'
 }
 
-# 3. 仅 BIOS
+# 3. 固件：BIOS，或 64 位 UEFI 且 Secure Boot 未开启（读 REINSTALL_SYS_ROOT）
+# The SecureBoot variable starts with 4 attribute bytes; the 5th byte is the state (0 off, 1 on).
 reinstall_check_firmware() {
-  [[ ! -d "$REINSTALL_SYS_ROOT/firmware/efi" ]] || reinstall_fail "检测到 $REINSTALL_SYS_ROOT/firmware/efi（当前仅支持 BIOS 启动）"
+  local efi="$REINSTALL_SYS_ROOT/firmware/efi" file size sb
+  REINSTALL_FIRMWARE='bios'
+  if [[ ! -d "$efi" ]]; then
+    log '固件：BIOS'
+    return 0
+  fi
+  file="$efi/fw_platform_size"
+  size=$(cat -- "$file" 2>/dev/null) || reinstall_fail "无法读取 UEFI 固件位数（$file）"
+  [[ "$size" == 64 ]] || reinstall_fail "仅支持 64 位 UEFI（当前 $size 位）"
+  file="$efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+  if [[ ! -e "$file" ]]; then
+    log '固件没有 Secure Boot 变量，按未开启处理'
+  else
+    sb=$(od -An -tu1 -j4 -N1 -- "$file" 2>/dev/null | tr -d '[:space:]') || sb=''
+    if [[ "$sb" == 1 ]]; then
+      reinstall_fail 'Secure Boot 已开启：请先在商家面板或固件设置里关闭 Secure Boot，再运行 [9]'
+    fi
+    [[ "$sb" == 0 ]] || reinstall_fail "无法确认 Secure Boot 状态（读取 $file 失败）"
+  fi
+  REINSTALL_FIRMWARE='uefi'
+  log '固件：UEFI（64 位，Secure Boot 未开启）'
 }
 
 # 4. 内存 >= 512 MiB
@@ -7260,6 +7285,43 @@ reinstall_check_grub() {
   if [[ "$REINSTALL_GRUB_FS" != ext2 && "$REINSTALL_GRUB_FS" != xfs ]]; then
     reinstall_fail "/boot/grub 文件系统不支持（当前 ${REINSTALL_GRUB_FS:-unknown}，仅支持 ext2/3/4 和 xfs）"
   fi
+}
+
+# 6b. 仅 UEFI：EFI 分区是与根分区同盘的普通 vfat 分区，且由 Debian 的 GRUB-EFI 引导。
+# 不读写固件启动项（NVRAM）：一次性启动仍由 /boot/grub/custom.cfg + grub-reboot 完成。
+reinstall_check_esp() {
+  local line src fstype edisk pkg ok=false cfg="$REINSTALL_ESP_DIR/EFI/debian/grub.cfg"
+  local efi_bin="$REINSTALL_ESP_DIR/EFI/debian/grubx64.efi"
+  line=$(findmnt -n -o SOURCE,FSTYPE "$REINSTALL_ESP_DIR" 2>/dev/null || true)
+  [[ -n "$line" ]] || reinstall_fail "UEFI 机器上没有挂载 $REINSTALL_ESP_DIR（EFI 分区），不支持"
+  IFS=$' \t' read -r src fstype <<<"$line"
+  [[ "$fstype" == vfat ]] || reinstall_fail "$REINSTALL_ESP_DIR 不是 FAT 文件系统（当前 $fstype），不支持"
+  if [[ ! "$src" =~ ^/dev/(vd[a-z]+[0-9]+|sd[a-z]+[0-9]+|nvme[0-9]+n[0-9]+p[0-9]+)$ ]]; then
+    reinstall_fail "EFI 分区不是普通分区（当前 $src），不支持"
+  fi
+  edisk=$(lsblk -no PKNAME "$src" 2>/dev/null | head -n 1 || true)
+  [[ "$edisk" == "$REINSTALL_DISK" ]] ||
+    reinstall_fail "EFI 分区 $src 在 /dev/$edisk 上，与根分区不在同一块盘，不支持"
+  # Two layouts. Signed (vendor images): EFI/debian/grub.cfg is a stub that must hand over with
+  # configfile. Unsigned grub-efi-amd64 (what [9] installs itself): no stub, the GRUB prefix is
+  # compiled into EFI/debian/grubx64.efi, so that file and the package must be there.
+  if [[ -e "$cfg" ]]; then
+    if [[ ! -r "$cfg" ]] || ! grep -Eq '^[[:space:]]*configfile[[:space:]]' "$cfg"; then
+      reinstall_fail "没有找到 Debian 的 GRUB-EFI 引导配置（$cfg），不支持"
+    fi
+  elif [[ ! -f "$efi_bin" ]] ||
+    [[ "$(dpkg-query -W -f='${Status}' grub-efi-amd64 2>/dev/null || true)" != 'install ok installed' ]]; then
+    reinstall_fail "EFI 分区上既没有 Debian 的 GRUB-EFI 引导配置（$cfg），也没有 grub-efi-amd64 安装的 $efi_bin，不支持"
+  fi
+  for pkg in grub-efi-amd64 grub-efi-amd64-signed; do
+    if [[ "$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)" == 'install ok installed' ]]; then
+      ok=true
+      break
+    fi
+  done
+  [[ "$ok" == true ]] ||
+    reinstall_fail '未安装 Debian 的 GRUB-EFI 软件包（grub-efi-amd64 或 grub-efi-amd64-signed），不支持'
+  log "EFI 分区：$src（vfat），Debian GRUB-EFI"
 }
 
 # 7. kexec 不能绕过 GRUB
@@ -7553,15 +7615,35 @@ reinstall_check_ipv4() {
   fi
 }
 
-# 12. IPv6（可选）：0 条默认路由不配置，多于 1 条拒绝
+# 12. IPv6（可选）：0 条默认路由、或默认路由的网卡上都没有全局地址时不配置；多条不同的默认路由拒绝
 reinstall_check_ipv6() {
   local -a v6_routes=() v6_addrs=() cidrs=() extras=()
-  local -A v6_kinds=()
-  local route line dynamic=false src c
+  local -A v6_kinds=() v6_devs=()
+  local route line dynamic=false src c dev noaddr=true
   REINSTALL_V6_MODE='none' REINSTALL_V6_IFACE='' REINSTALL_V6_ADDR='' REINSTALL_V6_GW='' REINSTALL_V6_EXTRA=''
+  REINSTALL_V6_ROUTES_NOADDR=0
   mapfile -t v6_routes < <(reinstall_ip -6 route show default | sed '/^[[:space:]]*$/d' || true)
   if (( ${#v6_routes[@]} == 0 )); then
     log '未检测到 IPv6 默认路由，重装后不配置 IPv6'
+    return 0
+  fi
+  # Every default route names a NIC, and none of those NICs has a usable global IPv6 address:
+  # IPv6 does not work now, so it is left unconfigured instead of rejected.
+  for line in "${v6_routes[@]}"; do
+    dev=$(reinstall_route_field dev "$line")
+    if [[ -z "$dev" ]]; then noaddr=false; break; fi
+    v6_devs["$dev"]=1
+  done
+  if [[ "$noaddr" == true ]]; then
+    for dev in "${!v6_devs[@]}"; do
+      mapfile -t v6_addrs < <(reinstall_ip -6 -o addr show scope global dev "$dev" |
+        grep -Evw 'temporary|deprecated|tentative' | sed '/^[[:space:]]*$/d' || true)
+      if (( ${#v6_addrs[@]} > 0 )); then noaddr=false; break; fi
+    done
+  fi
+  if [[ "$noaddr" == true ]]; then
+    REINSTALL_V6_ROUTES_NOADDR=${#v6_routes[@]}
+    warn "检测到 ${#v6_routes[@]} 条 IPv6 默认路由，但对应网卡上没有全局 IPv6 地址：当前 IPv6 不可用，重装后不配置 IPv6"
     return 0
   fi
   # dhcpcd and the kernel may both install the RA route: same gateway and NIC, only the metric
@@ -7704,6 +7786,7 @@ reinstall_preflight() {
   reinstall_check_memory
   reinstall_check_disk
   reinstall_check_grub
+  if [[ "$REINSTALL_FIRMWARE" == uefi ]]; then reinstall_check_esp; fi
   reinstall_check_kexec
   reinstall_check_tools
   reinstall_check_boot_space
@@ -7729,13 +7812,18 @@ reinstall_generate_password() {
 }
 
 reinstall_print_summary() {
-  local count i note v4="静态 $REINSTALL_V4_ADDR/$REINSTALL_V4_PREFIX，网关 $REINSTALL_V4_GW"
+  local count i note v4="静态 $REINSTALL_V4_ADDR/$REINSTALL_V4_PREFIX，网关 $REINSTALL_V4_GW" boot='BIOS'
+  local v6_none='IPv6：不配置（当前系统没有 IPv6 默认路由；若面板分配了 IPv6，重装后需手动添加）'
   if [[ "$REINSTALL_V4_MODE" == dhcp ]]; then v4="DHCP（当前 $REINSTALL_V4_ADDR/$REINSTALL_V4_PREFIX）"; fi
+  if [[ "$REINSTALL_FIRMWARE" == uefi ]]; then boot='UEFI'; fi
+  if (( REINSTALL_V6_ROUTES_NOADDR > 0 )); then
+    v6_none='IPv6：不配置（当前有 IPv6 默认路由但没有全局 IPv6 地址；若面板分配了 IPv6，重装后需手动添加）'
+  fi
   ui_use_target out
   printf '\n'
   ui_box_top '重装摘要'
   ui_box_line_color "${C_BOLD}${C_RED}" "将清空 /dev/$REINSTALL_DISK（$REINSTALL_DISK_SIZE）上的全部数据"
-  ui_box_line "目标系统：Debian 13 ($REINSTALL_SUITE) $REINSTALL_ARCH，BIOS / GPT，无 swap"
+  ui_box_line "目标系统：Debian 13 ($REINSTALL_SUITE) $REINSTALL_ARCH，$boot / GPT，无 swap"
   if [[ -n "$REINSTALL_TEST_MODE" ]]; then
     ui_box_line_color "$C_YELLOW" "测试模式：$REINSTALL_TEST_MODE"
   fi
@@ -7763,7 +7851,7 @@ reinstall_print_summary() {
   fi
   ui_box_line "IPv4：$v4；MAC $REINSTALL_V4_MAC（当前网卡 $REINSTALL_V4_IFACE）"
   case "$REINSTALL_V6_MODE" in
-    none) ui_box_line 'IPv6：不配置（当前系统没有 IPv6 默认路由；若面板分配了 IPv6，重装后需手动添加）' ;;
+    none) ui_box_line "$v6_none" ;;
     auto) ui_box_line "IPv6：自动（SLAAC/RA，当前 $REINSTALL_V6_ADDR）；MAC $REINSTALL_V6_MAC（当前网卡 $REINSTALL_V6_IFACE）" ;;
     *) ui_box_line "IPv6：静态 $REINSTALL_V6_ADDR，网关 $REINSTALL_V6_GW；MAC $REINSTALL_V6_MAC（当前网卡 $REINSTALL_V6_IFACE）" ;;
   esac
@@ -8098,11 +8186,18 @@ reinstall_write_net_env() {
     reinstall_env_line IPV6_GW "$REINSTALL_V6_GW"
     reinstall_env_line IPV6_EXTRA_ADDRS "$REINSTALL_V6_EXTRA"
     reinstall_env_line IPV6_MAC "$REINSTALL_V6_MAC"
+    reinstall_env_line FIRMWARE "$REINSTALL_FIRMWARE"
   } >"$out"
 }
 
+# BIOS: 1M biosgrub partition. UEFI: a new 300M ESP (never reused, always formatted), efibootmgr
+# installed explicitly and GRUB also copied to the removable path EFI/BOOT/BOOTX64.EFI.
 reinstall_write_preseed() {
-  local out=$1
+  local out=$1 layout='BIOS + GPT, 1M biosgrub' extra_pkgs=''
+  if [[ "$REINSTALL_FIRMWARE" == uefi ]]; then
+    layout='UEFI + GPT, 300M ESP'
+    extra_pkgs=' efibootmgr'
+  fi
   {
     cat <<EOF
 # Localization & time
@@ -8159,7 +8254,7 @@ d-i passwd/root-password-crypted password $REINSTALL_ROOT_HASH
 # Pre-partition self-check
 d-i partman/early_command string sh /404/early.sh check
 
-# Partitioning (BIOS + GPT, 1M biosgrub + ext4 /, no swap)
+# Partitioning ($layout + ext4 /, no swap)
 d-i partman-auto/disk string /dev/$REINSTALL_DISK
 d-i partman-auto/method string regular
 d-i partman-partitioning/choose_label string gpt
@@ -8167,11 +8262,25 @@ d-i partman-partitioning/default_label string gpt
 d-i partman/default_filesystem string ext4
 d-i partman-auto/expert_recipe string \\
     404root :: \\
+EOF
+    if [[ "$REINSTALL_FIRMWARE" == uefi ]]; then
+      cat <<EOF
+        300 300 300 free \\
+            \$iflabel{ gpt } \\
+            method{ efi } \\
+            format{ } \\
+        . \\
+EOF
+    else
+      cat <<EOF
         1 1 1 free \\
             \$iflabel{ gpt } \\
             \$reusemethod{ } \\
             method{ biosgrub } \\
         . \\
+EOF
+    fi
+    cat <<EOF
         1024 1024 -1 ext4 \\
             method{ format } \\
             format{ } \\
@@ -8196,7 +8305,7 @@ d-i partman/confirm_nooverwrite boolean true
 d-i base-installer/kernel/image string linux-image-$REINSTALL_ARCH
 d-i base-installer/install-recommends boolean false
 tasksel tasksel/first multiselect ssh-server
-d-i pkgsel/include string ifupdown curl ca-certificates systemd-timesyncd
+d-i pkgsel/include string ifupdown curl ca-certificates systemd-timesyncd$extra_pkgs
 d-i pkgsel/upgrade select safe-upgrade
 popularity-contest popularity-contest/participate boolean false
 
@@ -8204,6 +8313,11 @@ popularity-contest popularity-contest/participate boolean false
 d-i grub-installer/only_debian boolean true
 d-i grub-installer/with_other_os boolean false
 d-i grub-installer/bootdev string /dev/$REINSTALL_DISK
+EOF
+    if [[ "$REINSTALL_FIRMWARE" == uefi ]]; then
+      printf '%s\n' 'd-i grub-installer/force-efi-extra-removable boolean true'
+    fi
+    cat <<EOF
 d-i debian-installer/add-kernel-opts string net.ifnames=0 biosdevname=0
 
 # Finish
@@ -8408,6 +8522,21 @@ case "$mode" in
         if [ "$actual_sectors" != "$EXPECTED_SECTORS" ]; then
             abort_and_reboot "disk $TARGET_DISK sectors mismatch: actual=$actual_sectors expected=$EXPECTED_SECTORS"
         fi
+        case "${FIRMWARE:-}" in
+            uefi)
+                if [ ! -d /sys/firmware/efi ]; then
+                    abort_and_reboot "firmware mismatch: expected uefi, installer booted in BIOS mode"
+                fi
+                ;;
+            bios)
+                if [ -e /sys/firmware/efi ]; then
+                    abort_and_reboot "firmware mismatch: expected bios, installer booted in UEFI mode"
+                fi
+                ;;
+            *)
+                abort_and_reboot "unknown firmware mode: ${FIRMWARE:-empty}"
+                ;;
+        esac
         if ! v4_if=$(find_iface_by_mac "$IPV4_MAC"); then
             abort_and_reboot "IPv4 MAC $IPV4_MAC not found"
         fi
@@ -8417,7 +8546,7 @@ case "$mode" in
                 abort_and_reboot "IPv6 MAC $IPV6_MAC not found"
             fi
         fi
-        log_msg "selfcheck OK: disk=$TARGET_DISK sectors=$actual_sectors v4_if=$v4_if v6_if=$v6_if"
+        log_msg "selfcheck OK: disk=$TARGET_DISK sectors=$actual_sectors v4_if=$v4_if v6_if=$v6_if firmware=${FIRMWARE:-unknown}"
         ;;
     *)
         log_msg "unknown mode: $mode"
@@ -8625,8 +8754,10 @@ reinstall_build_overlay() {
 # ---- GRUB 一次性启动与重启 ---------------------------------------------------
 
 # Back up an existing custom.cfg once, drop any older 404-reinstall block and append a new one.
+# UEFI: load the video drivers first, so the installer has a console to draw on.
 reinstall_write_custom_cfg() {
-  local uuid=$1 rel=$2 fs_mod=$3 tmp
+  local uuid=$1 rel=$2 fs_mod=$3 tmp video=''
+  if [[ "$REINSTALL_FIRMWARE" == uefi ]]; then video=$'  insmod all_video\n'; fi
   if [[ -f "$REINSTALL_CUSTOM_CFG" ]]; then
     if [[ ! -f "$REINSTALL_CUSTOM_BAK" ]]; then
       cp -a -- "$REINSTALL_CUSTOM_CFG" "$REINSTALL_CUSTOM_BAK"
@@ -8639,7 +8770,7 @@ reinstall_write_custom_cfg() {
   cat <<EOF >>"$REINSTALL_CUSTOM_CFG"
 $REINSTALL_MARK_BEGIN
 menuentry '404-reinstall Debian 13 installer' --id $REINSTALL_GRUB_ENTRY_ID {
-  insmod part_gpt; insmod part_msdos; insmod $fs_mod
+${video}  insmod part_gpt; insmod part_msdos; insmod $fs_mod
   search --no-floppy --fs-uuid --set=root $uuid
   linux $rel/linux auto=true priority=critical lowmem/low=1 net.ifnames=0 biosdevname=0 language=en country=US locale=en_US.UTF-8 keymap=us
   initrd $rel/initrd.gz
