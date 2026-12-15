@@ -4724,6 +4724,7 @@ audit_regular_key_path() {
 
 audit_keys() {
   local file line fp comment key_type key_info recorded count owner mode ownership state
+  local -A seen_fingerprints=()
   local key_info_pattern='^[0-9]+[[:blank:]]+[^[:blank:]]+[[:blank:]](.*)[[:blank:]]\(([^()]*)\)$'
   state=$(trusted_keys_state_path)
   for file in "$AUDIT_ROOT"/root/.ssh/authorized_keys "$AUDIT_ROOT"/home/*/.ssh/authorized_keys; do
@@ -4737,10 +4738,13 @@ audit_keys() {
       fi
     fi
     count=$(ssh_public_key_fingerprints "$file" | sort -u | wc -l) || count=0
+    seen_fingerprints=()
     # shellcheck disable=SC2094 # audit_add only appends an in-memory finding.
     while IFS= read -r line || [[ -n "$line" ]]; do
       fp=$(ssh_public_key_fingerprints < <(printf '%s\n' "$line")) || continue
       [[ -n "$fp" ]] || continue
+      [[ -z "${seen_fingerprints[$fp]:-}" ]] || continue
+      seen_fingerprints[$fp]=1
       [[ -z "$AUDIT_SESSION_KEY" || "$fp" != "$AUDIT_SESSION_KEY" ]] || continue
       if [[ -n "$recorded" ]] && grep -Fxq "$fp" < <(printf '%s\n' "$recorded"); then continue; fi
       comment='' key_type='未知'
@@ -5214,6 +5218,10 @@ hardening_delete_key() {
   audit_regular_key_path "$file" || { warn '公钥路径不安全，跳过。'; return 0; }
   original=$(sha256sum -- "$file")
   before=$(ssh_public_key_fingerprints "$file" | sort -u) || { warn '无法完整解析公钥，跳过。'; return 0; }
+  if ! grep -Fxq "$remove" <<<"$before"; then
+    warn '这把公钥已不在文件里，跳过。'
+    return 0
+  fi
   count=$(wc -l <<<"$before")
   (( count > 1 )) || { warn '至少保留一把公钥，跳过。'; return 0; }
   : >"$stage"

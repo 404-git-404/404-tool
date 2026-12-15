@@ -312,6 +312,43 @@ if run_in_bash audit_session_key >/dev/null 2>&1; then fail 'ambiguous session a
 unset -f ps journalctl
 audit_session_key() { [[ -n "${session_key:-}" ]] && printf '%s\n' "$session_key"; }
 session_key=$current_fp
+
+check_duplicate_keys() {
+  local AUDIT_SESSION_KEY=$current_fp other_file="$root/home/person/.ssh/authorized_keys"
+  local -a AUDIT_FINDINGS=()
+  printf '%s\nrestrict %s duplicate\n%s\n' "$other" "$other" "$last" >"$file"
+  audit_keys
+  [[ ${#AUDIT_FINDINGS[@]} == 2 ]] || fail 'duplicate A key finding'
+  [[ "${AUDIT_FINDINGS[0]}" == $'A\tkey\t'"$file"$'\t'"$other_fp；没有归属记录，请选择保留哪些；$other_comment（ED25519）；共 2 把；当前会话=未匹配" ]] ||
+    fail 'did not use first key comment'
+  [[ "${AUDIT_FINDINGS[1]}" == $'A\tkey\t'"$file"$'\t'"$last_fp；"* ]] || fail 'lost next key'
+  UI_WIDTH=256 print_security_audit full >"$work/duplicate-audit"
+  grep -F -e 'A 建议删除' -e "$other_fp" -e "$last_fp" "$work/duplicate-audit"
+
+  printf '%s\n' "$other" >"$other_file"
+  AUDIT_FINDINGS=()
+  audit_keys
+  [[ ${#AUDIT_FINDINGS[@]} == 3 && "${AUDIT_FINDINGS[2]}" == $'A\tkey\t'"$other_file"$'\t'"$other_fp；"* ]] ||
+    fail 'same fingerprint in another account was suppressed'
+  AUDIT_SESSION_KEY=''
+  AUDIT_FINDINGS=()
+  audit_keys
+  [[ ${#AUDIT_FINDINGS[@]} == 3 && "${AUDIT_FINDINGS[0]}" == $'B\tkeys\t'"$file"$'\t'"$other_fp；没有归属记录；$other_comment（ED25519）；共 2 把；"* ]] ||
+    fail 'duplicate B key finding or wrong first comment'
+  rm -- "$other_file"
+  printf '%s\n%s\n' "$current" "$other" >"$file"
+}
+check_duplicate_keys
+
+check_missing_key() {
+  local before HARDENING_KEY_DELETED=true BACKUP_DIR="$work/missing-key-backup"
+  before=$(sha256sum "$file")
+  hardening_delete_key "$file" "$last_fp" 2>"$work/missing-key.warn"
+  grep -Fq '这把公钥已不在文件里，跳过。' "$work/missing-key.warn"
+  [[ "$HARDENING_KEY_DELETED" == false && $(sha256sum "$file") == "$before" && ! -e "$BACKUP_DIR" ]] ||
+    fail 'missing key was treated as deleted'
+}
+check_missing_key
 before=$(sha256sum "$file")
 hardening_delete_key "$file" "$current_fp"
 [[ $(sha256sum "$file") == "$before" ]] || fail 'deleted current key'
@@ -319,6 +356,8 @@ session_key=''
 hardening_delete_key "$file" "$other_fp"
 [[ $(sha256sum "$file") == "$before" ]] || fail 'unknown session deleted key'
 session_key=$current_fp
+printf '%s\n' "$other" >"$file"
+check_missing_key  # Missing-key warning takes precedence over the last-key guard.
 printf '%s\n' "$last" >"$file"
 before=$(sha256sum "$file")
 hardening_delete_key "$file" "$last_fp"
@@ -1167,7 +1206,7 @@ for reply in skip d m count; do
     rm -f "$TRUSTED_KEYS_STATE"
     printf '%s\n%s\n' "$current" "$other" >"$file"
     chmod 600 "$file"
-    if [[ "$reply" == count ]]; then printf '%s\n' "$last" >>"$file"; fi
+    if [[ "$reply" == count ]]; then printf 'restrict %s duplicate\n%s\n' "$other" "$last" >>"$file"; fi
     cp "$file" "$work/key-before"
     session_key=$current_fp
     choices='d = 删除，m = 标记为我的钥匙（以后体检不再列出），直接回车 = 跳过: '
@@ -1213,6 +1252,7 @@ for reply in skip d m count; do
       grep -Fq "$other_fp" "$BACKUP_DIR/audit-before.txt"
       if grep -Fq "$other_fp" "$BACKUP_DIR/audit-after.txt"; then fail 'key reported after marking'; fi
     elif [[ "$reply" == count ]]; then
+      [[ "$replies" == 2 && $(grep -Fxc "$expected_question" "$output") == 1 ]] || fail 'duplicate key prompted twice'
       diff -u <(printf '%s：没有归属记录，请选择保留哪些；共 %s 把\n' "$file" 3 "$file" 2) \
         <(grep -F "$file：没有归属记录，请选择保留哪些；共 " "$output")
       grep -F "$file：没有归属记录，请选择保留哪些；共 " "$output"
