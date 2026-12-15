@@ -6861,6 +6861,7 @@ REINSTALL_NEW_HOST=''
 REINSTALL_HOST_VALID=true
 REINSTALL_NEED_GPGV=false
 REINSTALL_DISK=''
+REINSTALL_ROOT_VG=''
 REINSTALL_DISK_SECTORS=0
 REINSTALL_DISK_SIZE=''
 REINSTALL_GRUB_FS=''
@@ -7119,7 +7120,7 @@ reinstall_check_disk_sizes() {
   for blk in "$REINSTALL_SYS_ROOT"/block/*; do
     [[ -r "$blk/size" ]] || continue
     name=${blk##*/}
-    case "$name" in loop*|ram*|zram*|sr*|nbd*|fd*) continue ;; esac
+    case "$name" in loop*|ram*|zram*|sr*|nbd*|fd*|dm-*) continue ;; esac
     size=$(<"$blk/size")
     if [[ "$size" == "$sectors" ]]; then count=$((count + 1)); fi
   done
@@ -7130,17 +7131,103 @@ reinstall_check_disk_sizes() {
   REINSTALL_DISK_SECTORS=$sectors
 }
 
-# 5. 根分区必须是普通分区，取其所在整盘
+reinstall_is_plain_partition() {
+  [[ "$1" =~ ^/dev/(vd[a-z]+[0-9]+|sd[a-z]+[0-9]+|nvme[0-9]+n[0-9]+p[0-9]+)$ ]]
+}
+
+# lsblk 只列出根逻辑卷用到的盘。还要检查整块目标盘涉及的所有卷组。
+reinstall_check_lvm_groups() {
+  local disk=$1 rows pv vg type other
+  local -A on_disk=() outside=()
+  on_disk[$REINSTALL_ROOT_VG]=1
+  rows=$(LVM_SUPPRESS_FD_WARNINGS=1 pvs --noheadings -o pv_name,vg_name 2>/dev/null) ||
+    reinstall_fail '无法读取 LVM 物理卷列表'
+  while IFS=$' \t' read -r pv vg; do
+    [[ -n "$vg" ]] || continue
+    type=$(lsblk -ndo TYPE "$pv" 2>/dev/null) || type=''
+    if [[ "$type" == disk ]]; then
+      other=${pv#/dev/}
+    else
+      other=$(lsblk -no PKNAME "$pv" 2>/dev/null | head -n 1) || other=''
+    fi
+    [[ -n "$other" ]] || reinstall_fail "无法确认物理卷 $pv 所在的盘"
+    if [[ "$other" == "$disk" ]]; then
+      on_disk[$vg]=1
+    else
+      outside[$vg]="$pv 在 /dev/$other 上"
+    fi
+  done <<<"$rows"
+  # 同一卷组在其他盘上的物理卷可能先列出。
+  for vg in "${!on_disk[@]}"; do
+    if [[ -n "${outside[$vg]:-}" ]]; then
+      reinstall_fail "卷组 $vg 有物理卷在 /dev/$disk 以外（${outside[$vg]}），重装会破坏它，不支持"
+    fi
+  done
+}
+
+reinstall_resolve_lvm_disk() {
+  local root_src=$1 type chain name disk vg
+  local -A seen=()
+  local -a disks=()
+  type=$(lsblk -no TYPE "$root_src" 2>/dev/null | head -n 1) || type=''
+  [[ "$type" == lvm ]] || reinstall_fail "根分区 $root_src 不是 LVM 逻辑卷（类型 ${type:-未知}），不支持"
+  chain=$(lsblk -rn --inverse -o NAME,TYPE "$root_src" 2>/dev/null) || chain=''
+  [[ -n "$chain" ]] || reinstall_fail "无法读取根分区 $root_src 的设备链"
+  while IFS=$' \t' read -r name type; do
+    case "$type" in
+      lvm|part) ;;
+      disk)
+        if [[ -z "${seen[$name]:-}" ]]; then
+          seen[$name]=1
+          disks+=("$name")
+        fi
+        ;;
+      *) reinstall_fail "根分区所在的设备链里有 $type（$name），只支持单盘 LVM，不支持加密、软 RAID 等" ;;
+    esac
+  done <<<"$chain"
+  if (( ${#disks[@]} != 1 )); then
+    reinstall_fail "根分区所在的 LVM 逻辑卷用到了 ${#disks[@]} 块盘（$(reinstall_join "${disks[@]}")），只支持单盘 LVM"
+  fi
+  disk=${disks[0]}
+  [[ "$disk" =~ ^(vd[a-z]+|sd[a-z]+|nvme[0-9]+n[0-9]+)$ ]] ||
+    reinstall_fail "根分区所在的盘 /dev/$disk 不是支持的磁盘类型"
+  if ! command -v lvs >/dev/null 2>&1 || ! command -v pvs >/dev/null 2>&1; then
+    reinstall_fail '缺少 LVM 工具（lvs/pvs），无法确认卷组'
+  fi
+  vg=$(LVM_SUPPRESS_FD_WARNINGS=1 lvs --noheadings -o vg_name "$root_src" 2>/dev/null) || vg=''
+  IFS=$' \t' read -r REINSTALL_ROOT_VG <<<"$vg"
+  [[ -n "$REINSTALL_ROOT_VG" ]] || reinstall_fail "无法确认根分区 $root_src 所在的卷组"
+  reinstall_check_lvm_groups "$disk"
+  REINSTALL_DISK=$disk
+  log "根分区在 LVM 上：卷组 $REINSTALL_ROOT_VG，所在盘 /dev/$disk"
+}
+
+reinstall_check_boot_disk() {
+  local src bdisk
+  src=$(findmnt -n -o SOURCE /boot 2>/dev/null || true)
+  [[ -n "$src" ]] || return 0
+  reinstall_is_plain_partition "$src" || reinstall_fail "/boot 不是普通分区（当前 $src），不支持"
+  bdisk=$(lsblk -no PKNAME "$src" 2>/dev/null | head -n 1) || bdisk=''
+  [[ "$bdisk" == "$REINSTALL_DISK" ]] || reinstall_fail "/boot 在 $src（/dev/$bdisk）上，与根分区不在同一块盘，不支持"
+}
+
+# 5. 根分区支持普通分区和单盘 LVM，独立 /boot 必须在同盘普通分区上
 reinstall_check_disk() {
   local root_src disk size
+  REINSTALL_ROOT_VG=''
   root_src=$(findmnt -n -o SOURCE / 2>/dev/null || true)
   [[ -n "$root_src" ]] || reinstall_fail '无法识别根分区设备'
-  if [[ ! "$root_src" =~ ^/dev/(vd[a-z]+[0-9]+|sd[a-z]+[0-9]+|nvme[0-9]+n[0-9]+p[0-9]+)$ ]]; then
-    reinstall_fail "根分区不是普通分区（当前 $root_src，不支持 dm/md 等设备）"
+  if reinstall_is_plain_partition "$root_src"; then
+    disk=$(lsblk -no PKNAME "$root_src" 2>/dev/null | head -n 1 || true)
+    [[ -n "$disk" ]] || reinstall_fail "无法获取根分区所在整盘（root=$root_src）"
+  elif [[ "$root_src" =~ ^/dev/mapper/[A-Za-z0-9._+-]+$ || "$root_src" =~ ^/dev/dm-[0-9]+$ ]]; then
+    reinstall_resolve_lvm_disk "$root_src"
+    disk=$REINSTALL_DISK
+  else
+    reinstall_fail "根分区设备不支持（当前 $root_src，只支持普通分区和单盘 LVM）"
   fi
-  disk=$(lsblk -no PKNAME "$root_src" 2>/dev/null | head -n 1 || true)
-  [[ -n "$disk" ]] || reinstall_fail "无法获取根分区所在整盘（root=$root_src）"
   reinstall_check_disk_sizes "$disk"
+  reinstall_check_boot_disk
   size=$(lsblk -ndo SIZE "/dev/$disk" 2>/dev/null | tr -d '[:space:]' || true)
   REINSTALL_DISK_SIZE=${size:-"$REINSTALL_DISK_SECTORS 扇区"}
 }
@@ -7155,6 +7242,9 @@ reinstall_check_grub() {
   grep -Fq 'next_entry' "$REINSTALL_GRUB_CFG" || reinstall_fail "$REINSTALL_GRUB_CFG 中没有 next_entry 逻辑"
   grep -Fq '41_custom' "$REINSTALL_GRUB_CFG" || reinstall_fail "$REINSTALL_GRUB_CFG 中没有 41_custom"
   abstraction=$(grub-probe --target=abstraction /boot/grub 2>/dev/null || true)
+  if [[ "$abstraction" =~ (^|[[:space:]])lvm([[:space:]]|$) ]]; then
+    reinstall_fail '/boot 在 LVM 逻辑卷里（GRUB 无法在那里清除一次性启动标记，自检失败时会反复进入安装器），只支持 /boot 为单独普通分区的 LVM 机器'
+  fi
   [[ -z "$abstraction" ]] || reinstall_fail "/boot/grub 使用了不支持的抽象层（$abstraction）"
   REINSTALL_GRUB_FS=$(grub-probe --target=fs /boot/grub 2>/dev/null || true)
   if [[ "$REINSTALL_GRUB_FS" != ext2 && "$REINSTALL_GRUB_FS" != xfs ]]; then
@@ -7641,6 +7731,9 @@ reinstall_print_summary() {
   fi
   if [[ -n "$REINSTALL_KEYS_FILE_OVERRIDE" ]]; then
     ui_box_line_color "$C_YELLOW" "测试：公钥文件改读 $REINSTALL_KEYS_FILE_OVERRIDE"
+  fi
+  if [[ -n "$REINSTALL_ROOT_VG" ]]; then
+    ui_box_line "原根分区在 LVM（卷组 $REINSTALL_ROOT_VG）上，重装后不再使用 LVM"
   fi
   if [[ "$REINSTALL_HOST_VALID" == true && "$REINSTALL_NEW_HOST" == "$REINSTALL_HOST" ]]; then
     ui_box_line "主机名：$REINSTALL_NEW_HOST"

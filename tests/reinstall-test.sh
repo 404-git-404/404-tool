@@ -294,19 +294,29 @@ t_disk_ok() {
   make_block sda 736
   make_block sr0 2097151
   make_block loop0 83886080
-  findmnt() { echo /dev/vda1; }
+  local lvm_boot=${1:-}
+  findmnt() {
+    case "$4" in
+      /) echo /dev/vda2 ;;
+      /boot) [[ -n "$lvm_boot" ]] && echo "$lvm_boot" ;;
+    esac
+  }
   lsblk() {
     local IFS=' '
     case "$*" in
-      '-no PKNAME /dev/vda1') echo vda ;;
+      '-no PKNAME /dev/vda2'|'-no PKNAME /dev/vda1') echo vda ;;
+      '-no PKNAME /dev/vdb1') echo vdb ;;
       '-ndo SIZE /dev/vda') echo ' 40G' ;;
       *) return 1 ;;
     esac
   }
   reinstall_check_disk
+  [[ -z "$REINSTALL_ROOT_VG" ]] || fail 'plain partition marked as LVM'
   [[ "$REINSTALL_DISK" == vda && "$REINSTALL_DISK_SECTORS" == 83886080 && "$REINSTALL_DISK_SIZE" == 40G ]] || fail "disk ok: $REINSTALL_DISK $REINSTALL_DISK_SECTORS $REINSTALL_DISK_SIZE"
 }
 expect_ok 'disk detection ignores loop devices' t_disk_ok
+expect_ok 'plain root with separate /boot on same disk' t_disk_ok /dev/vda1
+expect_die 'plain root with /boot on another disk' '/boot 在 /dev/vdb1（/dev/vdb）上，与根分区不在同一块盘，不支持' t_disk_ok /dev/vdb1
 
 t_disk_twins() {
   use_paths "$work/disk-twins"
@@ -323,8 +333,118 @@ t_disk_small() {
 }
 expect_die 'disk smaller than 4 GiB' '无法重装：目标盘 /dev/vda 小于 4 GiB（扇区数 8388607）' t_disk_small
 
-t_disk_dm() { findmnt() { echo /dev/mapper/vg-root; }; reinstall_check_disk; }
-expect_die 'root on device mapper' '无法重装：根分区不是普通分区' t_disk_dm
+lvm_disk() {
+  local lvm_case=$1 lvm_root=/dev/mapper/debian-root lvm_type=lvm lvm_disk_name=sda lvm_boot=/dev/sda1
+  local lvm_chain=$'debian-root lvm\nsda5 part\nsda disk' lvm_vg='  debian  ' lvm_pvs='  /dev/sda5 debian  '
+  use_paths "$work/lvm-$lvm_case"
+  case "$lvm_case" in
+    single) ;;
+    twin) make_block sdb 83886080 ;;
+    nvme)
+      lvm_root=/dev/dm-0 lvm_disk_name=nvme0n1 lvm_boot=/dev/nvme0n1p1
+      lvm_chain=$'debian-root lvm\nnvme0n1p3 part\nnvme0n1 disk'
+      lvm_pvs='/dev/nvme0n1p3 debian' ;;
+    whole)
+      lvm_disk_name=vdb lvm_boot=''
+      lvm_chain=$'debian-root lvm\nvdb disk'
+      lvm_pvs='/dev/vdb debian' ;;
+    repeated)
+      lvm_chain+=$'\nsda6 part\nsda disk'
+      lvm_pvs+=$'\n/dev/sda6 debian\n/dev/sdb1 other\n/dev/sdc1' ;;
+    crypt) lvm_chain=$'debian-root lvm\nlocked crypt\nsda5 part\nsda disk' ;;
+    raid) lvm_chain=$'debian-root lvm\nmd0 raid1\nsda5 part\nsda disk' ;;
+    multi) lvm_chain+=$'\nsdb5 part\nsdb disk' ;;
+    unsupported) lvm_chain=$'debian-root lvm\nxvda disk' ;;
+    md) lvm_root=/dev/md0 ;;
+    non-lvm) lvm_type=crypt ;;
+    no-chain) lvm_chain='' ;;
+    chain-error|no-lvs|no-pvs|pvs-error) ;;
+    no-vg) lvm_vg='   ' ;;
+    unknown-pv) lvm_pvs+=$'\n/dev/unknown debian' ;;
+    root-split) lvm_pvs+=$'\n/dev/sdb1 debian' ;;
+    data-split) lvm_pvs+=$'\n/dev/sdb1 data\n/dev/sda6 data' ;;
+    boot-other) lvm_boot=/dev/sdb1 ;;
+    boot-lvm) lvm_boot=/dev/mapper/debian-boot ;;
+    *) fail "unknown LVM case: $lvm_case" ;;
+  esac
+  make_block "$lvm_disk_name" 83886080
+  make_block dm-0 83886080
+  findmnt() {
+    case "$4" in
+      /) echo "$lvm_root" ;;
+      /boot) [[ -n "$lvm_boot" ]] && echo "$lvm_boot" ;;
+    esac
+  }
+  lsblk() {
+    local IFS=' '
+    case "$*" in
+      "-no TYPE $lvm_root") echo "$lvm_type" ;;
+      "-rn --inverse -o NAME,TYPE $lvm_root") echo "$lvm_chain"; [[ "$lvm_case" != chain-error ]] ;;
+      '-ndo TYPE /dev/vdb') echo disk ;;
+      '-ndo TYPE /dev/'*) echo part ;;
+      '-no PKNAME /dev/sda'[156]) echo sda ;;
+      '-no PKNAME /dev/sdb1') echo sdb ;;
+      '-no PKNAME /dev/nvme0n1p'[13]) echo nvme0n1 ;;
+      "-ndo SIZE /dev/$lvm_disk_name") echo ' 40G' ;;
+      *) return 1 ;;
+    esac
+  }
+  lvs() {
+    local IFS=' '
+    [[ "${LVM_SUPPRESS_FD_WARNINGS:-}" == 1 && "$*" == "--noheadings -o vg_name $lvm_root" ]] || return 1
+    echo "$lvm_vg"
+  }
+  pvs() {
+    local IFS=' '
+    [[ "${LVM_SUPPRESS_FD_WARNINGS:-}" == 1 && "$*" == '--noheadings -o pv_name,vg_name' ]] || return 1
+    echo "$lvm_pvs"
+    [[ "$lvm_case" != pvs-error ]]
+  }
+  if [[ "$lvm_case" == no-lvs || "$lvm_case" == no-pvs ]]; then
+    unset -f "${lvm_case#no-}"
+    ln -s "$(command -v head)" "$REINSTALL_SYS_ROOT/head"
+    # shellcheck disable=SC2123 # Hide any real LVM tools.
+    PATH="$REINSTALL_SYS_ROOT"
+  fi
+  reinstall_check_disk
+  [[ "$REINSTALL_DISK" == "$lvm_disk_name" && "$REINSTALL_ROOT_VG" == debian && "$REINSTALL_DISK_SIZE" == 40G ]] ||
+    fail "LVM: $REINSTALL_DISK $REINSTALL_ROOT_VG $REINSTALL_DISK_SIZE"
+}
+expect_ok 'single-disk LVM ignores equal-size dm-0' lvm_disk single
+grep -Fq '根分区在 LVM 上：卷组 debian，所在盘 /dev/sda' "$work/last.out" || fail 'missing LVM disk log'
+expect_die 'LVM with a second equal-size disk' '与目标盘 /dev/sda 扇区数（83886080）相同的块设备有 2 块，要求恰好 1 块' lvm_disk twin
+expect_ok 'dm-N root on NVMe' lvm_disk nvme
+expect_ok 'whole-disk PV without a partition in the chain' lvm_disk whole
+expect_ok 'deduplicate disks and ignore unrelated VGs and unassigned PVs' lvm_disk repeated
+expect_die 'encrypted PV' '根分区所在的设备链里有 crypt（locked），只支持单盘 LVM，不支持加密、软 RAID 等' lvm_disk crypt
+expect_die 'RAID PV' '根分区所在的设备链里有 raid1（md0），只支持单盘 LVM，不支持加密、软 RAID 等' lvm_disk raid
+expect_die 'multi-disk LV' '根分区所在的 LVM 逻辑卷用到了 2 块盘（sda sdb），只支持单盘 LVM' lvm_disk multi
+expect_die 'unsupported disk' '根分区所在的盘 /dev/xvda 不是支持的磁盘类型' lvm_disk unsupported
+expect_die 'md root' '根分区设备不支持（当前 /dev/md0，只支持普通分区和单盘 LVM）' lvm_disk md
+expect_die 'non-LVM mapper' '根分区 /dev/mapper/debian-root 不是 LVM 逻辑卷（类型 crypt），不支持' lvm_disk non-lvm
+expect_die 'empty device chain' '无法读取根分区 /dev/mapper/debian-root 的设备链' lvm_disk no-chain
+expect_die 'failed lsblk with partial output' '无法读取根分区 /dev/mapper/debian-root 的设备链' lvm_disk chain-error
+expect_die 'missing lvs' '缺少 LVM 工具（lvs/pvs），无法确认卷组' lvm_disk no-lvs
+expect_die 'missing pvs' '缺少 LVM 工具（lvs/pvs），无法确认卷组' lvm_disk no-pvs
+expect_die 'blank VG' '无法确认根分区 /dev/mapper/debian-root 所在的卷组' lvm_disk no-vg
+expect_die 'failed pvs with partial output' '无法读取 LVM 物理卷列表' lvm_disk pvs-error
+expect_die 'unresolved PV' '无法确认物理卷 /dev/unknown 所在的盘' lvm_disk unknown-pv
+expect_die 'root VG spans disks' '卷组 debian 有物理卷在 /dev/sda 以外（/dev/sdb1 在 /dev/sdb 上），重装会破坏它，不支持' lvm_disk root-split
+expect_die 'other VG spans disks, foreign PV listed first' '卷组 data 有物理卷在 /dev/sda 以外（/dev/sdb1 在 /dev/sdb 上），重装会破坏它，不支持' lvm_disk data-split
+expect_die 'LVM with /boot on another disk' '/boot 在 /dev/sdb1（/dev/sdb）上，与根分区不在同一块盘，不支持' lvm_disk boot-other
+expect_die 'separate LVM /boot' '/boot 不是普通分区（当前 /dev/mapper/debian-boot），不支持' lvm_disk boot-lvm
+
+lvm_summary() {
+  use_host
+  UI_WIDTH=200
+  REINSTALL_ROOT_VG=$1 REINSTALL_TEST_MODE=dry-run REINSTALL_KEYS_FILE_OVERRIDE="$work/keys"
+  reinstall_print_summary
+}
+expect_ok 'LVM summary' lvm_summary debian
+awk '/测试：公钥文件改读/ {k=NR} /原根分区在 LVM（卷组 debian）上，重装后不再使用 LVM/ {v=NR} /主机名：/ {h=NR}
+  END {exit !(k && v == k + 1 && h == v + 1)}' "$work/last.out" || fail 'missing or misplaced LVM summary'
+expect_ok 'plain partition summary' lvm_summary ''
+if grep -Fq 'LVM' "$work/last.out"; then fail 'unexpected LVM summary'; fi
 
 t_efi() { use_paths "$work/efi"; mkdir -p "$REINSTALL_SYS_ROOT/firmware/efi"; reinstall_check_firmware; }
 expect_die 'EFI firmware' '无法重装：检测到' t_efi
@@ -2223,8 +2343,10 @@ t_grub_no_next() { grub_fixture nonext; printf '### BEGIN /etc/grub.d/41_custom 
 expect_die 'grub: no next_entry logic' '中没有 next_entry 逻辑' t_grub_no_next
 t_grub_no_41() { grub_fixture no41; printf 'if [ "${next_entry}" ] ; then\n' >"$REINSTALL_GRUB_CFG"; reinstall_check_grub; }
 expect_die 'grub: no 41_custom' '中没有 41_custom' t_grub_no_41
-t_grub_abstraction() { grub_fixture lvm; GRUB_ABS=lvm; reinstall_check_grub; }
-expect_die 'grub: abstraction layer' '/boot/grub 使用了不支持的抽象层（lvm）' t_grub_abstraction
+t_grub_abstraction() { grub_fixture abstraction; GRUB_ABS=$1; reinstall_check_grub; }
+expect_die 'grub: LVM' '/boot 在 LVM 逻辑卷里（GRUB 无法在那里清除一次性启动标记，自检失败时会反复进入安装器），只支持 /boot 为单独普通分区的 LVM 机器' t_grub_abstraction lvm
+expect_die 'grub: multiple abstractions' '/boot 在 LVM 逻辑卷里' t_grub_abstraction 'mdraid1x lvm cryptodisk'
+expect_die 'grub: other abstraction' '/boot/grub 使用了不支持的抽象层（mdraid1x）' t_grub_abstraction mdraid1x
 t_grub_fs() { grub_fixture btrfs; GRUB_FS=btrfs; reinstall_check_grub; }
 expect_die 'grub: unsupported filesystem' '/boot/grub 文件系统不支持（当前 btrfs' t_grub_fs
 t_grub_tool() {
