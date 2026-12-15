@@ -1209,8 +1209,8 @@ for reply in skip d m count; do
     if [[ "$reply" == count ]]; then printf 'restrict %s duplicate\n%s\n' "$other" "$last" >>"$file"; fi
     cp "$file" "$work/key-before"
     session_key=$current_fp
-    choices='d = 删除，m = 标记为我的钥匙（以后体检不再列出），直接回车 = 跳过: '
-    expected_question="这把公钥 $other_fp $other_comment（ED25519）：$choices"
+    key_choices='d = 删除，m = 标记为我的钥匙（以后体检不再列出），直接回车 = 跳过: '
+    expected_question="这把公钥 $other_fp $other_comment（ED25519）：$key_choices"
     invalid='请输入 d 或 m，或直接回车跳过（Ctrl+C 退出）'
     replies=0
     : >"$work/tty"
@@ -1221,7 +1221,7 @@ for reply in skip d m count; do
       local question=$expected_question input
       if [[ "$reply:$replies" == d:1 ]]; then grep -Fxq "$invalid" "$work/tty"; fi
       replies=$((replies + 1))
-      if [[ "$reply:$replies" == count:2 ]]; then question="这把公钥 $last_fp last（ED25519）：$choices"; fi
+      if [[ "$reply:$replies" == count:2 ]]; then question="这把公钥 $last_fp last（ED25519）：$key_choices"; fi
       case "$reply:$replies" in
         skip:1|count:2) input='' ;;
         d:1) input=y ;;
