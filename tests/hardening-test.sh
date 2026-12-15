@@ -62,6 +62,7 @@ sed -e "s|^readonly AUDIT_ROOT=.*|readonly AUDIT_ROOT='$root'|" \
   -e "s|^readonly SINGBOX_CONFIG=.*|readonly SINGBOX_CONFIG='$root/etc/sing-box/config.json'|" \
   -e "s|^readonly CF_TIMER=.*|readonly CF_TIMER='$root/etc/systemd/system/vps-init-cloudflare-8443.timer'|" \
   -e "s|^readonly BACKUP_ROOT=.*|readonly BACKUP_ROOT='$work/hardening-backups'|"   -e "s|^readonly CLOUD_DISABLED_FLAG=.*|readonly CLOUD_DISABLED_FLAG='$root/etc/cloud/cloud-init.disabled'|"   -e "s|/root/vps-hardening-|$work/vps-hardening-|" \
+  -e "s|</dev/tty|<$work/tty-input|g" \
   -e "s|/dev/tty|$work/tty|g" "$repo/debian-init.sh" >"$work/installer"
 # shellcheck disable=SC1091
 source "$work/installer"
@@ -75,6 +76,8 @@ fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 errexit_probe() { echo 'errexit probe'; false; echo 'unexpected continuation'; }
 expect_bash_failure 'errexit probe' errexit_probe
 
+# Preserve the real prompt renderer before the menu tests replace read_tty.
+eval "render_$(declare -f read_tty)"
 # Actual menu, including an invalid choice and exit 0.
 for mapping in 1:quick 2:custom 3:smartdns 4:singbox 5:fail2ban 6:update 7:cleanup 8:hardening 9:reinstall 10:google-region; do
   INSTALL_MODE=''
@@ -309,6 +312,43 @@ if run_in_bash audit_session_key >/dev/null 2>&1; then fail 'ambiguous session a
 unset -f ps journalctl
 audit_session_key() { [[ -n "${session_key:-}" ]] && printf '%s\n' "$session_key"; }
 session_key=$current_fp
+
+check_duplicate_keys() {
+  local AUDIT_SESSION_KEY=$current_fp other_file="$root/home/person/.ssh/authorized_keys"
+  local -a AUDIT_FINDINGS=()
+  printf '%s\nrestrict %s duplicate\n%s\n' "$other" "$other" "$last" >"$file"
+  audit_keys
+  [[ ${#AUDIT_FINDINGS[@]} == 2 ]] || fail 'duplicate A key finding'
+  [[ "${AUDIT_FINDINGS[0]}" == $'A\tkey\t'"$file"$'\t'"$other_fp；没有归属记录，请选择保留哪些；$other_comment（ED25519）；共 2 把；当前会话=未匹配" ]] ||
+    fail 'did not use first key comment'
+  [[ "${AUDIT_FINDINGS[1]}" == $'A\tkey\t'"$file"$'\t'"$last_fp；"* ]] || fail 'lost next key'
+  UI_WIDTH=256 print_security_audit full >"$work/duplicate-audit"
+  grep -F -e 'A 建议删除' -e "$other_fp" -e "$last_fp" "$work/duplicate-audit"
+
+  printf '%s\n' "$other" >"$other_file"
+  AUDIT_FINDINGS=()
+  audit_keys
+  [[ ${#AUDIT_FINDINGS[@]} == 3 && "${AUDIT_FINDINGS[2]}" == $'A\tkey\t'"$other_file"$'\t'"$other_fp；"* ]] ||
+    fail 'same fingerprint in another account was suppressed'
+  AUDIT_SESSION_KEY=''
+  AUDIT_FINDINGS=()
+  audit_keys
+  [[ ${#AUDIT_FINDINGS[@]} == 3 && "${AUDIT_FINDINGS[0]}" == $'B\tkeys\t'"$file"$'\t'"$other_fp；没有归属记录；$other_comment（ED25519）；共 2 把；"* ]] ||
+    fail 'duplicate B key finding or wrong first comment'
+  rm -- "$other_file"
+  printf '%s\n%s\n' "$current" "$other" >"$file"
+}
+check_duplicate_keys
+
+check_missing_key() {
+  local before HARDENING_KEY_DELETED=true BACKUP_DIR="$work/missing-key-backup"
+  before=$(sha256sum "$file")
+  hardening_delete_key "$file" "$last_fp" 2>"$work/missing-key.warn"
+  grep -Fq '这把公钥已不在文件里，跳过。' "$work/missing-key.warn"
+  [[ "$HARDENING_KEY_DELETED" == false && $(sha256sum "$file") == "$before" && ! -e "$BACKUP_DIR" ]] ||
+    fail 'missing key was treated as deleted'
+}
+check_missing_key
 before=$(sha256sum "$file")
 hardening_delete_key "$file" "$current_fp"
 [[ $(sha256sum "$file") == "$before" ]] || fail 'deleted current key'
@@ -316,6 +356,8 @@ session_key=''
 hardening_delete_key "$file" "$other_fp"
 [[ $(sha256sum "$file") == "$before" ]] || fail 'unknown session deleted key'
 session_key=$current_fp
+printf '%s\n' "$other" >"$file"
+check_missing_key  # Missing-key warning takes precedence over the last-key guard.
 printf '%s\n' "$last" >"$file"
 before=$(sha256sum "$file")
 hardening_delete_key "$file" "$last_fp"
@@ -383,6 +425,54 @@ check_trusted_keys_migration() {
     fail 'migration did not remove only the legacy file from the nonempty directory'
 }
 check_trusted_keys_migration
+check_marked_keys() {
+  local BACKUP_DIR="$work/mark-backup" AUDIT_SESSION_KEY=$current_fp session_key other_account
+  local -a AUDIT_FINDINGS=() HARDENING_ACTIONS=()
+  printf '%s\n%s\n%s\n' "$current" "$other" "$last" >"$file"
+  other_account="$root/home/person/.ssh/authorized_keys"
+  printf '%s\t%s\n' "$other_account" "$last_fp" >"$TRUSTED_KEYS_STATE"
+  cp "$TRUSTED_KEYS_STATE" "$work/unrelated"
+  session_key=$last_fp
+  hardening_trust_key "$file" "$other_fp" 2>"$work/session-changed"
+  grep -Fq '当前会话发生变化，跳过。' "$work/session-changed"
+  session_key=$current_fp
+  hardening_trust_key "$other_account" "$last_fp" 2>"$work/key-gone"
+  grep -Fq '这把公钥已不在文件里，跳过。' "$work/key-gone"
+  cmp "$work/unrelated" "$TRUSTED_KEYS_STATE"
+  [[ ! -e "$BACKUP_DIR" && ${#HARDENING_ACTIONS[@]} == 0 ]]
+  hardening_trust_key "$file" "$other_fp"
+  cmp "$work/unrelated" "$BACKUP_DIR/files$TRUSTED_KEYS_STATE"
+  { cat "$work/unrelated"; printf '%s\t%s\n' "$file" "$current_fp" "$file" "$other_fp"; } >"$work/expected-state"
+  cmp "$work/expected-state" "$TRUSTED_KEYS_STATE"
+  [[ $(stat -c '%u:%g %a' "$TRUSTED_KEYS_STATE") == '0:0 600' ]]
+  AUDIT_FINDINGS=()
+  audit_keys
+  if grep -Fq "$file"$'\t'"$other_fp" <<<"${AUDIT_FINDINGS[*]}"; then fail 'marked key reported again'; fi
+  grep -Fq "$file"$'\t'"$last_fp" <<<"${AUDIT_FINDINGS[*]}"
+
+  # A pre-existing record does not implicitly trust a different session key.
+  printf '%s\t%s\n' "$file" "$other_fp" >"$TRUSTED_KEYS_STATE"
+  hardening_trust_key "$file" "$last_fp"
+  hardening_trust_key "$file" "$last_fp"
+  diff -u <(printf '%s\t%s\n' "$file" "$other_fp" "$file" "$last_fp") "$TRUSTED_KEYS_STATE"
+  mkdir -p "${LEGACY_TRUSTED_KEYS_STATE%/*}"
+  mv "$work/unrelated" "$LEGACY_TRUSTED_KEYS_STATE"
+  rm -- "$TRUSTED_KEYS_STATE"
+  hardening_trust_key "$file" "$other_fp"
+  [[ ! -e "$LEGACY_TRUSTED_KEYS_STATE" ]]
+  cmp "$work/expected-state" "$TRUSTED_KEYS_STATE"
+  diff -u <(printf '%s\t%s\n' "$other_account" "$last_fp") "$BACKUP_DIR/files$LEGACY_TRUSTED_KEYS_STATE"
+
+  # Never seed a different account with a session key absent from its file.
+  : >"$TRUSTED_KEYS_STATE"
+  hardening_trust_key "$other_account" "$other_fp"
+  diff -u <(printf '%s\t%s\n' "$other_account" "$other_fp") "$TRUSTED_KEYS_STATE"
+  printf '%s\n' "$last" >>"$other_account"
+  hardening_trust_key "$other_account" "$last_fp"
+  diff -u <(printf '%s\t%s\n' "$other_account" "$other_fp" "$other_account" "$last_fp") "$TRUSTED_KEYS_STATE"
+  printf '%s\n' "$other" >"$other_account"
+}
+check_marked_keys
 cp "$work/keys-after-delete" "$file"
 cp "$work/state-before-migration" "$TRUSTED_KEYS_STATE"
 
@@ -1109,36 +1199,66 @@ await_text() { local i; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19
   [[ ! -e "$BACKUP_ROOT" ]] || fail 'backup root created without actions'
   grep -Fq '没有 A 级建议项' "$work/flow-none"
 )
-for reply in n y; do
+for reply in skip d m count; do
   (
+    printf 'Testing key prompt: %s\n' "$reply"
+    UI_WIDTH=256
     rm -f "$TRUSTED_KEYS_STATE"
     printf '%s\n%s\n' "$current" "$other" >"$file"
     chmod 600 "$file"
+    if [[ "$reply" == count ]]; then printf 'restrict %s duplicate\n%s\n' "$other" "$last" >>"$file"; fi
     cp "$file" "$work/key-before"
     session_key=$current_fp
-    expected_question="删除这把公钥？$other_fp $other_comment（ED25519） [y/n] "
+    choices='d = 删除，m = 标记为我的钥匙（以后体检不再列出），直接回车 = 跳过: '
+    expected_question="这把公钥 $other_fp $other_comment（ED25519）：$choices"
+    invalid='请输入 d 或 m，或直接回车跳过（Ctrl+C 退出）'
     replies=0
     : >"$work/tty"
-    # shellcheck disable=SC2317 # Called by the real ask_yes_no.
+    C_TTY_BOLD=$'\033[1m' C_TTY_YELLOW=$'\033[33m' C_TTY_RESET=$'\033[0m'
+    # Use separate input and output files so read_tty can render and read normally.
+    # shellcheck disable=SC2317
     read_tty() {
-      [[ "$1" == "$expected_question" ]] || fail "unexpected question: $1"
-      if (( replies )); then cat "$work/tty"; fi
-      printf '%s\n' "$1"
+      local question=$expected_question input
+      if [[ "$reply:$replies" == d:1 ]]; then grep -Fxq "$invalid" "$work/tty"; fi
       replies=$((replies + 1))
-      if [[ "$reply" == y && "$replies" == 1 ]]; then printf -v "$2" ''; else printf -v "$2" '%s' "$reply"; fi
+      if [[ "$reply:$replies" == count:2 ]]; then question="这把公钥 $last_fp last（ED25519）：$choices"; fi
+      case "$reply:$replies" in
+        skip:1|count:2) input='' ;;
+        d:1) input=y ;;
+        d:2|count:1) input=' d ' ;;
+        m:1) input=$' \tM ' ;;
+        *) fail 'extra key prompt' ;;
+      esac
+      printf '%s\n' "$input" >"$work/tty-input"
+      render_read_tty "$@"
+      [[ $(<"$work/tty") == "${C_TTY_BOLD}${C_TTY_YELLOW}${question}${C_TTY_RESET}" ]] || fail "unexpected prompt: $(<"$work/tty")"
+      printf '%s\n' "$question"
     }
     output="$work/key-flow-$reply"
     run_security_hardening >"$output"
     grep -Fxq "$file：没有归属记录，请选择保留哪些；共 2 把" "$output"
     if grep -Eq '已了解上述风险|保留 .*？|确认删除|关闭 cloud-init 和 Guest Agent 后' "$output"; then fail 'unexpected notice or confirmation'; fi
-    if [[ "$reply" == n ]]; then
-      [[ $(grep -Fxc "$expected_question" "$output") == 1 && ! -s "$work/tty" ]] || fail 'expected one confirmation'
+    if [[ "$reply" == skip ]]; then
+      [[ "$replies" == 1 ]] || fail 'expected one prompt'
+      grep -Fq '已跳过，下次体检仍会列出。' "$output"
       cmp "$file" "$work/key-before"
       [[ -z "$BACKUP_DIR" && -z $(find "$BACKUP_ROOT" -mindepth 1 -print -quit) ]] || fail 'unused backup directory kept'
+    elif [[ "$reply" == m ]]; then
+      cmp "$file" "$work/key-before"
+      grep -Fx "$expected_question" "$output"
+      grep -F "已标记为你的钥匙，以后体检不再列出：$other_fp" "$output"
+      grep -Fq "已把 $file 中的 $other_fp 标记为你的钥匙；恢复：从 $TRUSTED_KEYS_STATE 删掉这一行" "$BACKUP_DIR/actions.txt"
+      diff -u <(printf '%s\t%s\n' "$file" "$current_fp" "$file" "$other_fp") "$TRUSTED_KEYS_STATE"
+      grep -Fq "$other_fp" "$BACKUP_DIR/audit-before.txt"
+      if grep -Fq "$other_fp" "$BACKUP_DIR/audit-after.txt"; then fail 'key reported after marking'; fi
+    elif [[ "$reply" == count ]]; then
+      [[ "$replies" == 2 && $(grep -Fxc "$expected_question" "$output") == 1 ]] || fail 'duplicate key prompted twice'
+      diff -u <(printf '%s：没有归属记录，请选择保留哪些；共 %s 把\n' "$file" 3 "$file" 2) \
+        <(grep -F "$file：没有归属记录，请选择保留哪些；共 " "$output")
+      grep -F "$file：没有归属记录，请选择保留哪些；共 " "$output"
+      diff -u <(printf '%s\n' "$current" "$last") "$file"
     else
-      diff -u <(printf '%s\n' "$expected_question" '请输入 y 确认，或 n 跳过/取消（Ctrl+C 退出）' "$expected_question") \
-        <(grep -Fx -e "$expected_question" -e '请输入 y 确认，或 n 跳过/取消（Ctrl+C 退出）' "$output")
-      grep -Fx -e "$expected_question" -e '请输入 y 确认，或 n 跳过/取消（Ctrl+C 退出）' "$output"
+      [[ "$replies" == 2 ]] || fail 'invalid input did not prompt again'
       [[ $(ssh_public_key_fingerprints "$file") == "$current_fp" ]] || fail 'confirmed key was not deleted'
       cmp "$BACKUP_DIR/files$file" "$work/key-before"
     fi
@@ -1146,6 +1266,46 @@ for reply in n y; do
   rm -rf -- "$BACKUP_ROOT"
 done
 rm -- "$file"
+
+# Change the target after the real key audit but before the live count and d/m recheck.
+check_changed_key_target() (
+  local change=$1 choice=$2 expected output="$work/key-changed-$1-$2"
+  local AUDIT_SESSION_KEY=$current_fp session_key=$current_fp
+  local -a AUDIT_FINDINGS=()
+  printf '%s\n%s\n' "$current" "$other" >"$file"
+  collect_security_audit() {
+    AUDIT_FINDINGS=()
+    audit_keys
+    [[ ${#AUDIT_FINDINGS[@]} == 1 ]] || fail 'expected one key before target change'
+    case "$change" in
+      empty) : >"$file" ;;
+      removed) rm -- "$file" ;;
+      symlink)
+        mv "$file" "$output.original"
+        ln -s "$output.original" "$file"
+        # shellcheck disable=SC2317 # Called only if a path guard regresses.
+        ssh_public_key_fingerprints() { touch "$output.read"; return 1; } ;;
+    esac
+  }
+  # shellcheck disable=SC2317 # Called by run_security_hardening.
+  read_tty() { printf -v "$2" '%s' "$choice"; }
+  run_security_hardening >"$output" 2>&1
+  grep -Fxq "$file：没有归属记录，请选择保留哪些；共 0 把" "$output"
+  case "$change:$choice" in
+    empty:d) expected='无法完整解析公钥，跳过。' ;;
+    empty:m) expected='这把公钥已不在文件里，跳过。' ;;
+    *) expected='公钥路径不安全，跳过。' ;;
+  esac
+  grep -Fq "$expected" "$output"
+  grep -Fq '没有执行任何修改，已删除未使用的备份目录。' "$output"
+  [[ ! -e "$output.read" && ! -e "$TRUSTED_KEYS_STATE" && -z "$BACKUP_DIR" ]]
+  rm -f -- "$file"
+  rmdir -- "$BACKUP_ROOT"
+)
+for change in empty removed symlink; do
+  check_changed_key_target "$change" d
+  check_changed_key_target "$change" m
+done
 
 (
   # shellcheck disable=SC2317 # Called by run_security_hardening.
