@@ -578,7 +578,7 @@ uefi_esp_fixture() {
   }
   lsblk() {
     local IFS=' '
-    [[ "$*" == "-no PKNAME ${uefi_esp_mount%% *}" ]] || return 1
+    [[ "$*" == "-no PKNAME ${uefi_esp_mount%%[[:space:]]*}" ]] || return 1
     printf '%s\n' "$uefi_esp_parent"
   }
   dpkg-query() {
@@ -612,6 +612,9 @@ expect_die 'ESP: no Debian grub.cfg' "无法重装：没有找到 Debian 的 GRU
 expect_die 'ESP: grub.cfg without configfile' "无法重装：没有找到 Debian 的 GRUB-EFI 引导配置（$work/uefi-esp-noconfigfile/boot/efi/EFI/debian/grub.cfg），不支持" uefi_esp noconfigfile
 expect_die 'ESP: no GRUB-EFI package' '无法重装：未安装 Debian 的 GRUB-EFI 软件包（grub-efi-amd64 或 grub-efi-amd64-signed），不支持' uefi_esp nopkg
 expect_ok 'ESP: only grub-efi-amd64-signed installed' uefi_esp signed
+uefi_esp_tab() { uefi_esp_fixture tab; uefi_esp_mount=$'/dev/vda15\tvfat'; reinstall_check_esp; }
+expect_ok 'ESP: findmnt output separated by a Tab' uefi_esp_tab
+grep -Fxq '[INFO] EFI 分区：/dev/vda15（vfat），Debian GRUB-EFI' "$work/last.out" || fail 'ESP with a Tab separator not parsed'
 
 # ---- 3b. tools, keyring and hostname ------------------------------------------
 
@@ -1486,6 +1489,7 @@ uefi_early_run() {
   expect_ok "early.sh check net.env ($1)" uefi_early_env "$1" "$root/net.env"
   sed -E "s#([ \"])/sys/#\\1$root/sys/#g; s#/404/net\\.env#$root/net.env#" "$gen/early.sh" >"$root/early.sh"
   grep -Fq "[ ! -d $root/sys/firmware/efi ]" "$root/early.sh" || fail 'early.sh firmware path not redirected'
+  grep -Fq "[ -e $root/sys/firmware/efi ]" "$root/early.sh" || fail 'early.sh BIOS firmware path not redirected'
   set +e
   uefi_early_out=$(PATH="$uefi_early_bin:$fake:$PATH" FAKE_SYSLOG="$work/syslog" sh "$root/early.sh" check 2>&1)
   uefi_early_rc=$?
@@ -1499,6 +1503,36 @@ uefi_early_run bios yes
 (( uefi_early_rc != 0 )) || fail 'early.sh check: BIOS expected, UEFI booted, but no abort'
 grep -Fxq '404-reinstall: SELFCHECK FAILED: firmware mismatch: expected bios, installer booted in UEFI mode - rebooting without touching disk' <<<"$uefi_early_out" ||
   fail "early.sh check bios/yes: $uefi_early_out"
+# A net.env without a FIRMWARE line, or with a value that is neither uefi nor bios, must abort
+# and reboot like any other mismatch, never fail on an unset variable or skip the check.
+uefi_early_bad() {
+  local root="$work/uefi-early-$1"
+  rm -rf -- "$root"
+  mkdir -p "$root/sys/block/vda" "$root/sys/class/net/eth0"
+  printf '83886080\n' >"$root/sys/block/vda/size"
+  printf '02:00:00:00:00:01\n' >"$root/sys/class/net/eth0/address"
+  expect_ok "early.sh check net.env ($1)" uefi_early_env bios "$root/net.env"
+  if [[ "$1" == nofirmware ]]; then
+    sed -i '/^FIRMWARE=/d' "$root/net.env"
+  else
+    sed -i "s/^FIRMWARE=.*/FIRMWARE='weird'/" "$root/net.env"
+  fi
+  sed -E "s#([ \"])/sys/#\\1$root/sys/#g; s#/404/net\\.env#$root/net.env#" "$gen/early.sh" >"$root/early.sh"
+  set +e
+  uefi_early_out=$(PATH="$uefi_early_bin:$fake:$PATH" FAKE_SYSLOG="$work/syslog" sh "$root/early.sh" check 2>&1)
+  uefi_early_rc=$?
+  set -e
+}
+uefi_early_bad nofirmware
+(( uefi_early_rc != 0 )) || fail 'early.sh check: no FIRMWARE line, but no abort'
+grep -Fxq '404-reinstall: SELFCHECK FAILED: unknown firmware mode: empty - rebooting without touching disk' <<<"$uefi_early_out" ||
+  fail "early.sh check without FIRMWARE: $uefi_early_out"
+if grep -Fq 'parameter not set' <<<"$uefi_early_out"; then fail "early.sh check without FIRMWARE hit set -u: $uefi_early_out"; fi
+uefi_early_bad weird
+(( uefi_early_rc != 0 )) || fail 'early.sh check: FIRMWARE=weird, but no abort'
+grep -Fxq '404-reinstall: SELFCHECK FAILED: unknown firmware mode: weird - rebooting without touching disk' <<<"$uefi_early_out" ||
+  fail "early.sh check with FIRMWARE=weird: $uefi_early_out"
+if grep -Fq 'selfcheck OK' <<<"$uefi_early_out"; then fail 'early.sh check accepted an unknown firmware mode'; fi
 uefi_early_run uefi yes
 (( uefi_early_rc == 0 )) || fail "early.sh check uefi/yes failed: $uefi_early_out"
 [[ "$uefi_early_out" == '404-reinstall: selfcheck OK: disk=vda sectors=83886080 v4_if=eth0 v6_if=none firmware=uefi' ]] ||

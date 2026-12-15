@@ -7293,7 +7293,7 @@ reinstall_check_esp() {
   local line src fstype edisk pkg ok=false cfg="$REINSTALL_ESP_DIR/EFI/debian/grub.cfg"
   line=$(findmnt -n -o SOURCE,FSTYPE "$REINSTALL_ESP_DIR" 2>/dev/null || true)
   [[ -n "$line" ]] || reinstall_fail "UEFI 机器上没有挂载 $REINSTALL_ESP_DIR（EFI 分区），不支持"
-  IFS=' ' read -r src fstype <<<"$line"
+  IFS=$' \t' read -r src fstype <<<"$line"
   [[ "$fstype" == vfat ]] || reinstall_fail "$REINSTALL_ESP_DIR 不是 FAT 文件系统（当前 $fstype），不支持"
   if [[ ! "$src" =~ ^/dev/(vd[a-z]+[0-9]+|sd[a-z]+[0-9]+|nvme[0-9]+n[0-9]+p[0-9]+)$ ]]; then
     reinstall_fail "EFI 分区不是普通分区（当前 $src），不支持"
@@ -8513,12 +8513,21 @@ case "$mode" in
         if [ "$actual_sectors" != "$EXPECTED_SECTORS" ]; then
             abort_and_reboot "disk $TARGET_DISK sectors mismatch: actual=$actual_sectors expected=$EXPECTED_SECTORS"
         fi
-        if [ "$FIRMWARE" = "uefi" ] && [ ! -d /sys/firmware/efi ]; then
-            abort_and_reboot "firmware mismatch: expected uefi, installer booted in BIOS mode"
-        fi
-        if [ "$FIRMWARE" = "bios" ] && [ -e /sys/firmware/efi ]; then
-            abort_and_reboot "firmware mismatch: expected bios, installer booted in UEFI mode"
-        fi
+        case "${FIRMWARE:-}" in
+            uefi)
+                if [ ! -d /sys/firmware/efi ]; then
+                    abort_and_reboot "firmware mismatch: expected uefi, installer booted in BIOS mode"
+                fi
+                ;;
+            bios)
+                if [ -e /sys/firmware/efi ]; then
+                    abort_and_reboot "firmware mismatch: expected bios, installer booted in UEFI mode"
+                fi
+                ;;
+            *)
+                abort_and_reboot "unknown firmware mode: ${FIRMWARE:-empty}"
+                ;;
+        esac
         if ! v4_if=$(find_iface_by_mac "$IPV4_MAC"); then
             abort_and_reboot "IPv4 MAC $IPV4_MAC not found"
         fi
@@ -8528,7 +8537,7 @@ case "$mode" in
                 abort_and_reboot "IPv6 MAC $IPV6_MAC not found"
             fi
         fi
-        log_msg "selfcheck OK: disk=$TARGET_DISK sectors=$actual_sectors v4_if=$v4_if v6_if=$v6_if firmware=$FIRMWARE"
+        log_msg "selfcheck OK: disk=$TARGET_DISK sectors=$actual_sectors v4_if=$v4_if v6_if=$v6_if firmware=${FIRMWARE:-unknown}"
         ;;
     *)
         log_msg "unknown mode: $mode"
