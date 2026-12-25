@@ -3,11 +3,50 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/404-git-404/404-tool/internal/domaincheck"
 )
+
+type failingWriter struct {
+	err error
+}
+
+func (w failingWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+type staticResolver struct {
+	ipv4 []net.IP
+}
+
+func (r staticResolver) LookupIP(_ context.Context, network, _ string) ([]net.IP, error) {
+	if network == "ip4" {
+		return r.ipv4, nil
+	}
+	return nil, nil
+}
+
+func (r staticResolver) LookupCNAME(_ context.Context, _ string) (string, error) {
+	return "", nil
+}
 
 func TestColorSelection(t *testing.T) {
 	if !colorEnabled(os.ModeCharDevice, false) {
@@ -134,7 +173,7 @@ func TestLoadDomainsFromFileAndStdin(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	domains, reportInput, err := loadDomainsFromArgs([]string{"-f", listFile}, nil)
+	domains, reportInput, err := loadDomainsFromArgs(context.Background(), []string{"-f", listFile}, nil)
 	if err != nil {
 		t.Fatalf("loadDomainsFromArgs(-f) error: %v", err)
 	}
@@ -146,18 +185,64 @@ func TestLoadDomainsFromFileAndStdin(t *testing.T) {
 		t.Fatalf("reportInput = %q, want %q", reportInput, "file:targets.txt (4 domains)")
 	}
 
-	domains2, reportInput2, err := loadDomainsFromArgs([]string{"--file=" + listFile}, nil)
+	domains2, reportInput2, err := loadDomainsFromArgs(context.Background(), []string{"--file=" + listFile}, nil)
 	if err != nil || strings.Join(domains2, ",") != wantDomains || reportInput2 != "file:targets.txt (4 domains)" {
 		t.Fatalf("--file= mismatch: domains=%v input=%q err=%v", domains2, reportInput2, err)
 	}
 
-	stdinDomains, stdinInput, err := loadDomainsFromArgs([]string{"--file", "-"}, strings.NewReader("alpha.example/beta.example\n"))
+	stdinDomains, stdinInput, err := loadDomainsFromArgs(context.Background(), []string{"--file", "-"}, strings.NewReader("alpha.example/beta.example\n"))
 	if err != nil || strings.Join(stdinDomains, ",") != "alpha.example,beta.example" {
 		t.Fatalf("stdin mismatch: domains=%v err=%v", stdinDomains, err)
 	}
 	if stdinInput != "file:stdin (2 domains)" {
 		t.Fatalf("stdin reportInput = %q, want %q", stdinInput, "file:stdin (2 domains)")
 	}
+}
+
+func TestBlockingStdinRespondsToContextCancel(t *testing.T) {
+	t.Run("timeout while blocked on stdin returns exit 1", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		defer pr.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+
+		var stdout bytes.Buffer
+		var stderr bytes.Buffer
+		started := time.Now()
+		status := run(ctx, []string{"-f", "-"}, pr, &stdout, &stderr, false)
+		elapsed := time.Since(started)
+
+		if status != 1 {
+			t.Fatalf("canceled stdin status = %d, want 1 (stderr=%q)", status, stderr.String())
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("canceled stdin took too long: %v", elapsed)
+		}
+		if !strings.Contains(stderr.String(), "interrupted") {
+			t.Fatalf("expected interrupted message on stderr, got %q", stderr.String())
+		}
+	})
+
+	t.Run("already canceled context on stdin returns exit 1 immediately", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer pw.Close()
+		defer pr.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		var stdout bytes.Buffer
+		var stderr bytes.Buffer
+		status := run(ctx, []string{"--file", "-"}, pr, &stdout, &stderr, false)
+		if status != 1 {
+			t.Fatalf("already-canceled stdin status = %d, want 1 (stderr=%q)", status, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "interrupted") {
+			t.Fatalf("expected interrupted message on stderr, got %q", stderr.String())
+		}
+	})
 }
 
 func TestCanceledContextExitsNonZero(t *testing.T) {
@@ -168,5 +253,85 @@ func TestCanceledContextExitsNonZero(t *testing.T) {
 	status := run(ctx, []string{"example.invalid"}, nil, &stdout, &stderr, false)
 	if status != 1 {
 		t.Fatalf("canceled run status = %d, want 1 (stderr=%q)", status, stderr.String())
+	}
+}
+
+func TestRunExitsOneOnStdoutWriteError(t *testing.T) {
+	const domain = "write-err.test"
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: domain},
+		DNSNames:              []string{domain},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(45 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := tls.X509KeyPair(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	parsed, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots.AddCert(parsed)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = &tls.Config{
+		Certificates:     []tls.Certificate{cert},
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519},
+		NextProtos:       []string{"h2", "http/1.1"},
+	}
+	srv.StartTLS()
+	defer srv.Close()
+	_, port, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origConfigFromEnv := configFromEnv
+	configFromEnv = func(func(string) string) (domaincheck.Config, error) {
+		cfg := domaincheck.DefaultConfig()
+		cfg.Port = port
+		cfg.RootCAs = roots
+		cfg.Resolver = staticResolver{ipv4: []net.IP{net.ParseIP("127.0.0.1")}}
+		cfg.DomainTimeout = 5 * time.Second
+		return cfg, nil
+	}
+	t.Cleanup(func() { configFromEnv = origConfigFromEnv })
+
+	t.Setenv("HOME", t.TempDir())
+	var stderr bytes.Buffer
+	status := run(context.Background(), []string{domain}, nil, failingWriter{err: errors.New("broken pipe")}, &stderr, false)
+	if status != 1 {
+		t.Fatalf("stdout write error status = %d, want 1 (stderr=%q)", status, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "broken pipe") {
+		t.Fatalf("stderr did not report write error: %q", stderr.String())
 	}
 }

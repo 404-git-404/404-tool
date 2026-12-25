@@ -63,24 +63,40 @@ func runPool(ctx context.Context, domains []string, workers int, check func(cont
 		go func() {
 			defer wg.Done()
 			for item := range jobs {
-				done <- completed{item.index, check(ctx, item.domain)}
+				if ctx.Err() != nil {
+					return
+				}
+				result := check(ctx, item.domain)
+				if ctx.Err() != nil {
+					return
+				}
+				done <- completed{item.index, result}
 			}
 		}()
 	}
 	go func() {
+		defer func() {
+			close(jobs)
+			wg.Wait()
+			close(done)
+		}()
 		for index, domain := range domains {
-			jobs <- job{index, domain}
+			if ctx.Err() != nil {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case jobs <- job{index, domain}:
+			}
 		}
-		close(jobs)
-		wg.Wait()
-		close(done)
 	}()
 	results := make([]Result, len(domains))
 	count := 0
 	for item := range done {
 		results[item.index] = item.result
 		count++
-		if progress != nil {
+		if progress != nil && ctx.Err() == nil {
 			progress(count, len(domains), item.result.Domain)
 		}
 	}
@@ -105,6 +121,10 @@ func (d *Detector) checkWithBudget(parentCtx context.Context, domain string, bud
 	result := Result{
 		Domain: domain, IP: "-", TLS13: Fail, X25519: Fail, H2: Fail,
 		ReadyMS: "-", CertDays: "-", CDN: "-", HTTP: "-", Redirect: "-", Result: Pass,
+	}
+	if parentCtx.Err() != nil {
+		result.Result = Fail
+		return result
 	}
 
 	hasBudget := budget > 0
@@ -527,10 +547,6 @@ func (d *Detector) probeHTTP(ctx context.Context, domain string, ip net.IP) http
 				return d.cfg.DialContext(ctx, network, d.endpoint(ip))
 			},
 		}
-		client := &http.Client{
-			Transport:     transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}
 		request, reqErr := http.NewRequestWithContext(attemptCtx, http.MethodGet, "https://"+domain+"/", nil)
 		if reqErr != nil {
 			transport.CloseIdleConnections()
@@ -540,7 +556,7 @@ func (d *Detector) probeHTTP(ctx context.Context, domain string, ip net.IP) http
 		request.Host = domain
 		request.Header.Set("User-Agent", bashCompatibleUserAgent)
 		request.Header.Set("Accept", "*/*")
-		response, err := client.Do(request)
+		response, err := transport.RoundTrip(request)
 		outcome.Attempts = attempt
 		if err == nil {
 			outcome.OK = true
@@ -592,42 +608,46 @@ func classifyRedirect(domain, port string, outcome httpOutcome) (Status, string,
 	if strings.ContainsAny(location, "\r\n\t") {
 		return Warn, "INVALID", "无法解析"
 	}
-	lowerLocation := strings.ToLower(location)
 	if strings.HasPrefix(location, "//") {
 		location = "https:" + location
-	} else if !strings.HasPrefix(lowerLocation, "http://") && !strings.HasPrefix(lowerLocation, "https://") {
-		if !strings.HasPrefix(location, "/") && strings.Contains(location, ":") {
-			return Warn, "INVALID", "无法解析"
-		}
-		return Warn, "RELATIVE", "相对路径"
 	}
 	parsed, err := url.Parse(location)
-	if err != nil || parsed.Hostname() == "" {
+	if err != nil {
 		return Warn, "INVALID", "无法解析"
 	}
-	if strings.EqualFold(parsed.Scheme, "http") {
+	if parsed.Scheme == "" {
+		return Warn, "RELATIVE", "相对路径"
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http":
+		if parsed.Hostname() == "" {
+			return Warn, "INVALID", "无法解析"
+		}
 		return Warn, "HTTP", "降级 HTTP"
-	}
-	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
-	if host == "" {
+	case "https":
+		host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+		if host == "" {
+			return Warn, "INVALID", "无法解析"
+		}
+		expectedPort := port
+		if expectedPort == "" {
+			expectedPort = "443"
+		}
+		if parsedPort := parsed.Port(); parsedPort != "" && parsedPort != expectedPort {
+			return Warn, "CROSS", fmt.Sprintf("跨目标/非标准端口（:%s）", parsedPort)
+		}
+		targetDomain := strings.TrimSuffix(strings.ToLower(domain), ".")
+		if host == targetDomain {
+			return Warn, "SAME", "同主机"
+		}
+		if (strings.HasPrefix(targetDomain, "www.") && host == strings.TrimPrefix(targetDomain, "www.")) ||
+			(!strings.HasPrefix(targetDomain, "www.") && host == "www."+targetDomain) {
+			return Warn, "WWW", "www 切换"
+		}
+		return Warn, "CROSS", "跨主机"
+	default:
 		return Warn, "INVALID", "无法解析"
 	}
-	expectedPort := port
-	if expectedPort == "" {
-		expectedPort = "443"
-	}
-	if parsedPort := parsed.Port(); parsedPort != "" && parsedPort != expectedPort {
-		return Warn, "CROSS", fmt.Sprintf("跨目标/非标准端口（:%s）", parsedPort)
-	}
-	targetDomain := strings.TrimSuffix(strings.ToLower(domain), ".")
-	if host == targetDomain {
-		return Warn, "SAME", "同主机"
-	}
-	if (strings.HasPrefix(targetDomain, "www.") && host == strings.TrimPrefix(targetDomain, "www.")) ||
-		(!strings.HasPrefix(targetDomain, "www.") && host == "www."+targetDomain) {
-		return Warn, "WWW", "www 切换"
-	}
-	return Warn, "CROSS", "跨主机"
 }
 
 func detectCDN(cname string, header http.Header) (string, string) {

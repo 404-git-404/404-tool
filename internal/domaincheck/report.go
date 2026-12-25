@@ -6,15 +6,16 @@ import (
 	"fmt"
 	"html/template"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 )
 
+const MaxReportInputRunes = 256
+
 var headers = []string{"DOMAIN", "IP", "TLS1.3", "X25519", "H2", "READY(ms)", "CERT(d)", "CDN", "HTTP", "REDIRECT", "RESULT"}
 
-func PrintTable(writer io.Writer, results []Result, color bool) {
+func PrintTable(writer io.Writer, results []Result, color bool) error {
 	rows := make([][]string, len(results))
 	widths := make([]int, len(headers))
 	for index, header := range headers {
@@ -28,37 +29,64 @@ func PrintTable(writer io.Writer, results []Result, color bool) {
 			}
 		}
 	}
-	border := func() {
-		fmt.Fprint(writer, "+")
+	border := func() error {
+		if _, err := fmt.Fprint(writer, "+"); err != nil {
+			return err
+		}
 		for _, width := range widths {
-			fmt.Fprint(writer, strings.Repeat("-", width+2), "+")
+			if _, err := fmt.Fprint(writer, strings.Repeat("-", width+2), "+"); err != nil {
+				return err
+			}
 		}
-		fmt.Fprintln(writer)
+		_, err := fmt.Fprintln(writer)
+		return err
 	}
-	printRow := func(values []string) {
-		fmt.Fprint(writer, "|")
+	printRow := func(values []string) error {
+		if _, err := fmt.Fprint(writer, "|"); err != nil {
+			return err
+		}
 		for index, value := range values {
-			fmt.Fprintf(writer, " %s%s |", terminalValue(value, color), strings.Repeat(" ", widths[index]-len(value)))
+			if _, err := fmt.Fprintf(writer, " %s%s |", terminalValue(value, color), strings.Repeat(" ", widths[index]-len(value))); err != nil {
+				return err
+			}
 		}
-		fmt.Fprintln(writer)
+		_, err := fmt.Fprintln(writer)
+		return err
 	}
-	border()
-	printRow(headers)
-	border()
+	if err := border(); err != nil {
+		return err
+	}
+	if err := printRow(headers); err != nil {
+		return err
+	}
+	if err := border(); err != nil {
+		return err
+	}
 	for _, row := range rows {
-		printRow(row)
+		if err := printRow(row); err != nil {
+			return err
+		}
 	}
-	border()
-	fmt.Fprintln(writer, "DETAILS")
+	if err := border(); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintln(writer, "DETAILS"); err != nil {
+		return err
+	}
 	for _, result := range results {
 		if len(result.Reasons) == 0 {
 			continue
 		}
-		fmt.Fprintf(writer, "%s:\n", result.Domain)
+		if _, err := fmt.Fprintf(writer, "%s:\n", result.Domain); err != nil {
+			return err
+		}
 		for _, reason := range result.Reasons {
-			fmt.Fprintf(writer, "  - %s\n", reason.Text)
+			if _, err := fmt.Fprintf(writer, "  - %s\n", reason.Text); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
 func terminalValue(value string, color bool) string {
@@ -77,18 +105,27 @@ func terminalValue(value string, color bool) string {
 	}
 }
 
+func clampReportInput(input string) string {
+	runes := []rune(input)
+	if len(runes) <= MaxReportInputRunes {
+		return input
+	}
+	const ellipsis = "..."
+	return string(runes[:MaxReportInputRunes-len(ellipsis)]) + ellipsis
+}
+
 func SummarizeReportInput(sourceFile, rawInput string, domains []string) string {
 	if sourceFile != "" {
 		name := filepath.Base(sourceFile)
 		if sourceFile == "-" {
 			name = "stdin"
 		}
-		return fmt.Sprintf("file:%s (%d domains)", name, len(domains))
+		return clampReportInput(fmt.Sprintf("file:%s (%d domains)", name, len(domains)))
 	}
 	if len(domains) > 10 {
-		return fmt.Sprintf("%s ... (+%d more)", strings.Join(domains[:5], "/"), len(domains)-5)
+		return clampReportInput(fmt.Sprintf("%s ... (+%d more)", strings.Join(domains[:5], "/"), len(domains)-5))
 	}
-	return rawInput
+	return clampReportInput(rawInput)
 }
 
 type reportData struct {
@@ -135,6 +172,7 @@ func RenderHTML(writer io.Writer, input string, results []Result, generated time
 			displayInput = fmt.Sprintf("%s ... (+%d more)", strings.Join(parts[:5], "/"), len(parts)-5)
 		}
 	}
+	displayInput = clampReportInput(displayInput)
 	data := reportData{Time: generated.UTC().Format("2006-01-02 15:04:05 UTC"), Input: displayInput, Targets: len(results), Results: results}
 	for _, result := range results {
 		switch result.Result {
@@ -152,33 +190,6 @@ func RenderHTML(writer io.Writer, input string, results []Result, generated time
 	}{data, headers})
 }
 
-func ensureSafeLogDir(directory string) error {
-	info, err := os.Lstat(directory)
-	if err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return errors.New("log directory must not be a symlink")
-		}
-		if !info.IsDir() {
-			return errors.New("log directory path exists and is not a directory")
-		}
-		return nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return err
-	}
-	info, err = os.Lstat(directory)
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return errors.New("log directory must be a real directory")
-	}
-	return nil
-}
-
 func WriteHTMLLog(home, input string, results []Result, now time.Time) (string, error) {
 	if !filepath.IsAbs(home) {
 		return "", errors.New("HOME is not absolute")
@@ -188,34 +199,6 @@ func WriteHTMLLog(home, input string, results []Result, now time.Time) (string, 
 		return "", err
 	}
 	directory := filepath.Join(home, "domain-check-logs")
-	if err := ensureSafeLogDir(directory); err != nil {
-		return "", err
-	}
 	stamp := now.UTC().Format("20060102-150405")
-	for suffix := 0; suffix < 1000; suffix++ {
-		name := fmt.Sprintf("domain-check-%s.html", stamp)
-		if suffix > 0 {
-			name = fmt.Sprintf("domain-check-%s-%d.html", stamp, suffix)
-		}
-		path := filepath.Join(directory, name)
-		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if errors.Is(err, os.ErrExist) {
-			continue
-		}
-		if err != nil {
-			return "", err
-		}
-		_, writeErr := file.Write(rendered.Bytes())
-		closeErr := file.Close()
-		if writeErr != nil || closeErr != nil {
-			_ = os.Remove(path)
-			if writeErr != nil {
-				return "", writeErr
-			}
-			return "", closeErr
-		}
-		absolute, err := filepath.Abs(path)
-		return absolute, err
-	}
-	return "", errors.New("unable to reserve a unique HTML log")
+	return writeHTMLLogFile(directory, stamp, rendered.Bytes())
 }

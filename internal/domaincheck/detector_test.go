@@ -257,7 +257,7 @@ func TestParseDomainsAndConcurrency(t *testing.T) {
 	if err != nil || strings.Join(domains, ",") != "example.com,test.example" {
 		t.Fatalf("unexpected domains: %v, %v", domains, err)
 	}
-	for _, invalid := range []string{"", "/example.com", "example.com/", "example.com//test.com", "1.1.1.1", "-bad.example"} {
+	for _, invalid := range []string{"", "/example.com", "example.com/", "example.com//test.com", "192.0.2.1", "-bad.example"} {
 		if _, err := ParseDomains(invalid); err == nil {
 			t.Errorf("accepted invalid input %q", invalid)
 		}
@@ -335,6 +335,58 @@ func TestParseDomainsFromReader(t *testing.T) {
 	}
 	if _, err := ParseDomainsFromReader(strings.NewReader("# nothing here\n  \n")); err == nil {
 		t.Fatal("accepted empty reader input")
+	}
+}
+
+func TestParseDomainsLimits(t *testing.T) {
+	t.Run("reader rejects oversized input", func(t *testing.T) {
+		oversized := strings.Repeat("a.example\n", (MaxInputBytes/len("a.example\n"))+2)
+		if _, err := ParseDomainsFromReader(strings.NewReader(oversized)); err == nil || !strings.Contains(err.Error(), "maximum size") {
+			t.Fatalf("expected max size error, got %v", err)
+		}
+	})
+
+	t.Run("reader rejects too many unique targets", func(t *testing.T) {
+		var b strings.Builder
+		for i := range MaxTargets + 1 {
+			fmt.Fprintf(&b, "d%d.example\n", i)
+		}
+		if _, err := ParseDomainsFromReader(strings.NewReader(b.String())); err == nil || !strings.Contains(err.Error(), "too many domains") {
+			t.Fatalf("expected max targets error from reader, got %v", err)
+		}
+	})
+
+	t.Run("positional rejects too many unique targets", func(t *testing.T) {
+		parts := make([]string, MaxTargets+1)
+		for i := range parts {
+			parts[i] = fmt.Sprintf("d%d.example", i)
+		}
+		if _, err := ParseDomains(strings.Join(parts, "/")); err == nil || !strings.Contains(err.Error(), "too many domains") {
+			t.Fatalf("expected max targets error from positional arg, got %v", err)
+		}
+	})
+}
+
+func TestParseDomainsEscapesAndTruncatesInvalidTokens(t *testing.T) {
+	ansiToken := "\x1b[31mred\rhost"
+	_, err := ParseDomains("good.example/" + ansiToken)
+	if err == nil {
+		t.Fatal("accepted ANSI control token")
+	}
+	if strings.ContainsAny(err.Error(), "\x1b\r") {
+		t.Fatalf("error leaked raw control characters: %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), `\x1b[31mred\rhost`) {
+		t.Fatalf("error did not escape control sequence: %q", err.Error())
+	}
+
+	longToken := strings.Repeat("a", 200) + "_bad"
+	_, err = ParseDomainsFromReader(strings.NewReader(longToken + "\n"))
+	if err == nil {
+		t.Fatal("accepted oversized invalid token")
+	}
+	if !strings.Contains(err.Error(), "...") || len(err.Error()) > 160 {
+		t.Fatalf("long invalid token was not truncated cleanly (len=%d): %q", len(err.Error()), err.Error())
 	}
 }
 
@@ -1284,6 +1336,38 @@ func TestWorkerPoolConcurrencyCap(t *testing.T) {
 	}
 }
 
+func TestRunPoolStopsDispatchAndProgressOnCancellation(t *testing.T) {
+	const total = 1000
+	domains := make([]string, total)
+	for i := range domains {
+		domains[i] = fmt.Sprintf("cancel-%04d.test", i)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var started atomic.Int32
+	var progressCount atomic.Int32
+	results := runPool(ctx, domains, 4, func(ctx context.Context, domain string) Result {
+		if started.Add(1) >= 4 {
+			cancel()
+		}
+		<-ctx.Done()
+		return Result{Domain: domain, Result: Fail}
+	}, func(_, _ int, _ string) {
+		progressCount.Add(1)
+	})
+
+	if len(results) != total {
+		t.Fatalf("results len = %d, want %d", len(results), total)
+	}
+	if started.Load() >= 50 {
+		t.Fatalf("runPool kept dispatching after cancel: started=%d", started.Load())
+	}
+	if progressCount.Load() != 0 {
+		t.Fatalf("runPool emitted progress after cancel: progress=%d", progressCount.Load())
+	}
+}
+
 func TestMixedBatch100TargetsBoundedOrderedAndComplete(t *testing.T) {
 	const (
 		total   = 100
@@ -1492,6 +1576,36 @@ func TestHTTPTimeoutWarnPreservesCoreTLSResults(t *testing.T) {
 	}
 }
 
+func TestHTTPMalformedLocationPreserves3xxAndClassifiesInvalid(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		location string
+	}{
+		{name: "malformed ipv6 host", location: "http://[::1"},
+		{name: "tab in location", location: "/bad\tloc"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const domain = "malformed-loc.test"
+			server := startTLSServer(t, domain, []tls.CurveID{tls.X25519}, http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+				writer.Header().Set("Location", tc.location)
+				writer.WriteHeader(http.StatusFound)
+			}))
+			cfg := configForServer(server, &fakeResolver{ipv4: []net.IP{net.ParseIP("127.0.0.1")}})
+			detector, _ := New(cfg)
+			result := detector.Check(context.Background(), domain)
+			if result.HTTP != "302" {
+				t.Fatalf("expected HTTP 302 to be preserved, got HTTP=%q reasons=%+v", result.HTTP, result.Reasons)
+			}
+			if result.Redirect != "INVALID" {
+				t.Fatalf("expected Redirect=INVALID, got %q", result.Redirect)
+			}
+			if containsReason(result, "HTTP 请求失败") {
+				t.Fatalf("malformed Location misclassified as HTTP failure: %+v", result.Reasons)
+			}
+		})
+	}
+}
+
 func TestHTMLIsEscapedAndUnique(t *testing.T) {
 	results := []Result{{
 		Domain: "safe.example", IP: "203.0.113.1", TLS13: Pass, X25519: Pass, H2: Pass,
@@ -1554,6 +1668,26 @@ func TestHTMLReportHardening(t *testing.T) {
 		if fileInfo.Mode().Perm() != 0o600 {
 			t.Fatalf("log file mode = %o, want 600", fileInfo.Mode().Perm())
 		}
+
+		// Existing loose 0755 log directory must be tightened to 0700.
+		looseHome := t.TempDir()
+		looseDir := filepath.Join(looseHome, "domain-check-logs")
+		if err := os.Mkdir(looseDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(looseDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := WriteHTMLLog(looseHome, "utc.example", results, nonUTC); err != nil {
+			t.Fatalf("WriteHTMLLog on existing 0755 dir failed: %v", err)
+		}
+		tightInfo, err := os.Stat(looseDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tightInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("existing 0755 log dir mode = %o, want 700", tightInfo.Mode().Perm())
+		}
 	}
 
 	// Reject symlink log directory.
@@ -1564,6 +1698,20 @@ func TestHTMLReportHardening(t *testing.T) {
 		if _, err := WriteHTMLLog(symlinkHome, "utc.example", results, nonUTC); err == nil {
 			t.Fatal("WriteHTMLLog accepted symlink log directory")
 		}
+	}
+
+	// Independent display length cap even when deduplicated down to 1 domain.
+	hugeDuplicate := strings.Repeat("dup.example/", 1000) + "dup.example"
+	clamped := SummarizeReportInput("", hugeDuplicate, []string{"dup.example"})
+	if len([]rune(clamped)) > MaxReportInputRunes || !strings.HasSuffix(clamped, "...") {
+		t.Fatalf("SummarizeReportInput did not clamp huge duplicate input: len=%d val=%q", len([]rune(clamped)), clamped)
+	}
+	var clampedHTML bytes.Buffer
+	if err := RenderHTML(&clampedHTML, hugeDuplicate, results, nonUTC); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(clampedHTML.String(), strings.Repeat("dup.example/", 40)) {
+		t.Fatal("RenderHTML wrote unclamped huge Input into HTML")
 	}
 
 	// Input summary for >10 domains and --file source.
@@ -1597,7 +1745,9 @@ func TestTerminalTableContainsStableFieldsAndDetails(t *testing.T) {
 		Reasons: []Reason{{Warn, "HTTP detail"}},
 	}}
 	var output bytes.Buffer
-	PrintTable(&output, results, false)
+	if err := PrintTable(&output, results, false); err != nil {
+		t.Fatalf("PrintTable failed: %v", err)
+	}
 	text := output.String()
 	for _, field := range headers {
 		if !strings.Contains(text, field) {
@@ -1620,7 +1770,9 @@ func TestTerminalTableColorsEveryStatusCell(t *testing.T) {
 		ReadyMS: "42", CertDays: "FAIL", CDN: "-", HTTP: "200", Redirect: "-", Result: Warn,
 	}}
 	var output bytes.Buffer
-	PrintTable(&output, results, true)
+	if err := PrintTable(&output, results, true); err != nil {
+		t.Fatalf("PrintTable failed: %v", err)
+	}
 	text := output.String()
 	for sequence, count := range map[string]int{
 		"\x1b[32mPASS\x1b[0m": 1,
@@ -1630,6 +1782,18 @@ func TestTerminalTableColorsEveryStatusCell(t *testing.T) {
 		if strings.Count(text, sequence) != count {
 			t.Fatalf("color sequence %q count = %d, want %d", sequence, strings.Count(text, sequence), count)
 		}
+	}
+}
+
+type errWriter struct{ err error }
+
+func (w errWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestPrintTablePropagatesWriteError(t *testing.T) {
+	wantErr := errors.New("write failed")
+	err := PrintTable(errWriter{err: wantErr}, []Result{{Domain: "err.example", Result: Pass}}, false)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("PrintTable error = %v, want %v", err, wantErr)
 	}
 }
 
@@ -1732,6 +1896,34 @@ func TestClassifyRedirectEdgeCases(t *testing.T) {
 			port:       "443",
 			outcome:    httpOutcome{OK: true, Code: http.StatusSeeOther, Location: "/wiki/Help:Contents"},
 			wantStatus: Warn, wantCode: "RELATIVE", wantDetailPart: "相对路径",
+		},
+		{
+			name:       "relative path with colon in query stays RELATIVE",
+			domain:     "example.com",
+			port:       "443",
+			outcome:    httpOutcome{OK: true, Code: http.StatusFound, Location: "path?a=1:2"},
+			wantStatus: Warn, wantCode: "RELATIVE", wantDetailPart: "相对路径",
+		},
+		{
+			name:       "relative path with slash before colon stays RELATIVE",
+			domain:     "example.com",
+			port:       "443",
+			outcome:    httpOutcome{OK: true, Code: http.StatusFound, Location: "foo/bar:baz"},
+			wantStatus: Warn, wantCode: "RELATIVE", wantDetailPart: "相对路径",
+		},
+		{
+			name:       "mailto scheme is INVALID",
+			domain:     "example.com",
+			port:       "443",
+			outcome:    httpOutcome{OK: true, Code: http.StatusFound, Location: "mailto:user@example.com"},
+			wantStatus: Warn, wantCode: "INVALID", wantDetailPart: "无法解析",
+		},
+		{
+			name:       "opaque http scheme without host is INVALID",
+			domain:     "example.com",
+			port:       "443",
+			outcome:    httpOutcome{OK: true, Code: http.StatusFound, Location: "http:foo"},
+			wantStatus: Warn, wantCode: "INVALID", wantDetailPart: "无法解析",
 		},
 	}
 

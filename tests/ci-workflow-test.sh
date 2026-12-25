@@ -191,3 +191,86 @@ for state in success failure cancelled skipped missing empty; do
   fi
 done
 echo 'PASS: bounded CI HTTP retries, rate limits, diagnostics, anonymous artifacts, failure preservation and required gate'
+
+# Pinned Go installer verifies SHA-256 before extraction and leaves no residue on tampering.
+grep -Eq "^readonly GO_SHA256='[0-9a-f]{64}'\$" "$repo/.github/scripts/install-go.sh" ||
+  fail 'install-go.sh must pin a 64-hex SHA-256'
+grep -Eq '^readonly GO_URL="https://go\.dev/dl/\$\{GO_ARCHIVE\}"$' "$repo/.github/scripts/install-go.sh" ||
+  fail 'install-go.sh must download from official https://go.dev/dl/'
+if grep -Fq 'actions/setup-go' "$repo/.github/workflows/domain-check-go.yml" "$repo/.github/workflows/release.yml"; then
+  fail 'workflows must install Go via verified install-go.sh instead of actions/setup-go'
+fi
+
+install_work=$(mktemp -d)
+mkdir -p "$install_work/bin" "$install_work/scripts" "$install_work/pkg/go/bin" "$install_work/runner-ok" "$install_work/runner-bad"
+cat >"$install_work/pkg/go/bin/go" <<'FAKEGO'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+if [[ "${1:-}" == env && "${2:-}" == GOVERSION ]]; then
+  echo 'go1.26.12'
+  exit 0
+fi
+if [[ "${1:-}" == version ]]; then
+  echo 'go version go1.26.12 linux/amd64'
+  exit 0
+fi
+exit 1
+FAKEGO
+chmod +x "$install_work/pkg/go/bin/go"
+tar -czf "$install_work/go-fixture.tar.gz" -C "$install_work/pkg" go
+cp "$install_work/go-fixture.tar.gz" "$install_work/go-tampered.tar.gz"
+printf 'tampered' >>"$install_work/go-tampered.tar.gz"
+fixture_sha=$(sha256sum "$install_work/go-fixture.tar.gz" | awk '{print $1}')
+cp "$repo/.github/scripts/ci-fetch.sh" "$install_work/scripts/ci-fetch.sh"
+sed -E "s/^readonly GO_SHA256='[0-9a-f]{64}'\$/readonly GO_SHA256='${fixture_sha}'/" \
+  "$repo/.github/scripts/install-go.sh" >"$install_work/scripts/install-go.sh"
+chmod +x "$install_work/scripts/install-go.sh" "$install_work/scripts/ci-fetch.sh"
+cat >"$install_work/bin/curl" <<'INSTALLCURL'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+headers='' output=''
+while (( $# )); do
+  case "$1" in
+    --dump-header) headers=$2; shift 2 ;;
+    --output) output=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf 'HTTP/2 200\r\n' >"$headers"
+cp "$INSTALL_GO_FIXTURE_FILE" "$output"
+printf '200'
+INSTALLCURL
+chmod +x "$install_work/bin/curl"
+
+PATH="$install_work/bin:$PATH" \
+  RUNNER_TEMP="$install_work/runner-ok" \
+  GITHUB_PATH="$install_work/github_path_ok" \
+  INSTALL_GO_FIXTURE_FILE="$install_work/go-fixture.tar.gz" \
+  bash "$install_work/scripts/install-go.sh" >"$install_work/ok.out" 2>"$install_work/ok.err" || {
+    cat "$install_work/ok.out" "$install_work/ok.err" >&2
+    rm -rf -- "$install_work"
+    fail 'install-go.sh rejected a valid SHA-256 archive'
+  }
+[[ -x "$install_work/runner-ok/go/bin/go" ]] || { rm -rf -- "$install_work"; fail 'install-go.sh did not install go binary'; }
+grep -Fxq "$install_work/runner-ok/go/bin" "$install_work/github_path_ok" || { rm -rf -- "$install_work"; fail 'install-go.sh did not append GITHUB_PATH'; }
+if compgen -G "$install_work/runner-ok/install-go.*" >/dev/null; then
+  rm -rf -- "$install_work"
+  fail 'install-go.sh left temporary work directory behind on success'
+fi
+
+tamper_rc=0
+PATH="$install_work/bin:$PATH" \
+  RUNNER_TEMP="$install_work/runner-bad" \
+  GITHUB_PATH="$install_work/github_path_bad" \
+  INSTALL_GO_FIXTURE_FILE="$install_work/go-tampered.tar.gz" \
+  bash "$install_work/scripts/install-go.sh" >"$install_work/bad.out" 2>"$install_work/bad.err" || tamper_rc=$?
+(( tamper_rc != 0 )) || { rm -rf -- "$install_work"; fail 'install-go.sh accepted a tampered Go archive'; }
+grep -Fq '::error::' "$install_work/bad.err" || { rm -rf -- "$install_work"; fail 'install-go.sh failed without ::error:: annotation'; }
+[[ ! -e "$install_work/runner-bad/go" ]] || { rm -rf -- "$install_work"; fail 'install-go.sh extracted tampered archive'; }
+[[ ! -s "$install_work/github_path_bad" ]] || { rm -rf -- "$install_work"; fail 'install-go.sh modified GITHUB_PATH on failure'; }
+if compgen -G "$install_work/runner-bad/install-go.*" >/dev/null; then
+  rm -rf -- "$install_work"
+  fail 'install-go.sh left temporary work directory behind on failure'
+fi
+rm -rf -- "$install_work"
+echo 'PASS: pinned Go installer SHA-256 verification and tamper rejection'

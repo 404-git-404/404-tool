@@ -192,6 +192,7 @@ for gate in tag-format tag-matches-head on-main versions release-absent latest-n
 done
 grep -Fq 'release-checks.sh versions "$TAG" dist' "$workflow" || fail 'the packaged files are not version-checked'
 grep -Fq 'release-checks.sh on-main HEAD origin/main' "$workflow" || fail 'the checked-out commit must be tested for being on main'
+grep -Fq 'bash .github/scripts/install-go.sh' "$workflow" || fail 'release.yml must install Go via verified install-go.sh'
 grep -Fxq '          cp debian-init.sh alpine-init.sh dist/' "$workflow" || fail 'wrong scripts in Release packaging'
 grep -Fxq '          sha256sum debian-init.sh alpine-init.sh domain-check-linux-amd64 domain-check-linux-arm64 > SHA256SUMS' "$workflow" || fail 'wrong scripts in Release checksum manifest'
 grep -Fxq "            dist/debian-init.sh dist/alpine-init.sh dist/domain-check-linux-amd64 dist/domain-check-linux-arm64 dist/SHA256SUMS \\" "$workflow" || fail 'wrong Release attachments'

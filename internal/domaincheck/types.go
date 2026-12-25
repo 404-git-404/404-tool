@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type Status string
@@ -20,6 +21,12 @@ const (
 	Pass Status = "PASS"
 	Warn Status = "WARN"
 	Fail Status = "FAIL"
+)
+
+const (
+	MaxInputBytes       = 4 * 1024 * 1024 // 4 MiB
+	MaxTargets          = 10000
+	maxErrorTokenLength = 80
 )
 
 const Usage = "Usage:\n" +
@@ -140,20 +147,37 @@ type httpOutcome struct {
 	Attempts int
 }
 
+func formatInvalidToken(token string) string {
+	if len(token) > maxErrorTokenLength {
+		cut := maxErrorTokenLength
+		for cut > 0 && !utf8.RuneStart(token[cut]) {
+			cut--
+		}
+		if cut == 0 {
+			cut = maxErrorTokenLength
+		}
+		token = token[:cut] + "..."
+	}
+	return fmt.Sprintf("%q", token)
+}
+
 func ParseDomains(argument string) ([]string, error) {
 	if argument == "" || strings.TrimSpace(argument) != argument ||
 		strings.HasPrefix(argument, "/") || strings.HasSuffix(argument, "/") ||
 		strings.Contains(argument, "//") {
-		return nil, fmt.Errorf("invalid domain list: %q", argument)
+		return nil, fmt.Errorf("invalid domain list: %s", formatInvalidToken(argument))
 	}
 	seen := make(map[string]bool)
 	domains := make([]string, 0)
 	for _, segment := range strings.Split(argument, "/") {
 		domain := strings.ToLower(segment)
 		if !validDomain(domain) {
-			return nil, fmt.Errorf("invalid domain: %s", segment)
+			return nil, fmt.Errorf("invalid domain: %s", formatInvalidToken(segment))
 		}
 		if !seen[domain] {
+			if len(domains) >= MaxTargets {
+				return nil, fmt.Errorf("too many domains: maximum is %d", MaxTargets)
+			}
 			seen[domain] = true
 			domains = append(domains, domain)
 		}
@@ -161,14 +185,29 @@ func ParseDomains(argument string) ([]string, error) {
 	return domains, nil
 }
 
+type countingReader struct {
+	reader io.Reader
+	count  int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.reader.Read(p)
+	c.count += int64(n)
+	return n, err
+}
+
 func ParseDomainsFromReader(reader io.Reader) ([]string, error) {
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	limited := &countingReader{reader: io.LimitReader(reader, MaxInputBytes+1)}
+	scanner := bufio.NewScanner(limited)
+	scanner.Buffer(make([]byte, 0, 64*1024), MaxInputBytes+1)
 
 	seen := make(map[string]bool)
 	domains := make([]string, 0)
 	lineNumber := 0
 	for scanner.Scan() {
+		if limited.count > MaxInputBytes {
+			return nil, fmt.Errorf("input exceeds maximum size of %d bytes", MaxInputBytes)
+		}
 		lineNumber++
 		line := scanner.Text()
 		if lineNumber == 1 {
@@ -183,19 +222,25 @@ func ParseDomainsFromReader(reader io.Reader) ([]string, error) {
 		}
 		for _, field := range strings.Fields(line) {
 			if strings.HasPrefix(field, "/") || strings.HasSuffix(field, "/") || strings.Contains(field, "//") {
-				return nil, fmt.Errorf("line %d: invalid domain: %s", lineNumber, field)
+				return nil, fmt.Errorf("line %d: invalid domain: %s", lineNumber, formatInvalidToken(field))
 			}
 			for _, segment := range strings.Split(field, "/") {
 				domain := strings.ToLower(segment)
 				if !validDomain(domain) {
-					return nil, fmt.Errorf("line %d: invalid domain: %s", lineNumber, segment)
+					return nil, fmt.Errorf("line %d: invalid domain: %s", lineNumber, formatInvalidToken(segment))
 				}
 				if !seen[domain] {
+					if len(domains) >= MaxTargets {
+						return nil, fmt.Errorf("too many domains: maximum is %d", MaxTargets)
+					}
 					seen[domain] = true
 					domains = append(domains, domain)
 				}
 			}
 		}
+	}
+	if limited.count > MaxInputBytes {
+		return nil, fmt.Errorf("input exceeds maximum size of %d bytes", MaxInputBytes)
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err

@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/404-git-404/404-tool/internal/domaincheck"
@@ -16,6 +18,8 @@ import (
 var version = "dev"
 var commit = "unknown"
 var buildDate = "unknown"
+
+var configFromEnv = domaincheck.ConfigFromEnv
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -34,13 +38,17 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return 0
 	}
 
-	domains, reportInput, err := loadDomainsFromArgs(args, stdin)
+	domains, reportInput, err := loadDomainsFromArgs(ctx, args, stdin)
 	if err != nil {
+		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			fmt.Fprintf(stderr, "domain-check: interrupted: %v\n", err)
+			return 1
+		}
 		fmt.Fprintf(stderr, "domain-check: %v\n%s\n", err, domaincheck.Usage)
 		return 2
 	}
 
-	cfg, err := domaincheck.ConfigFromEnv(os.Getenv)
+	cfg, err := configFromEnv(os.Getenv)
 	if err != nil {
 		fmt.Fprintf(stderr, "domain-check: %v\n", err)
 		return 2
@@ -57,7 +65,10 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		fmt.Fprintf(stderr, "domain-check: interrupted: %v\n", ctx.Err())
 		return 1
 	}
-	domaincheck.PrintTable(stdout, results, color)
+	if err := domaincheck.PrintTable(stdout, results, color); err != nil {
+		fmt.Fprintf(stderr, "domain-check: unable to write output: %v\n", err)
+		return 1
+	}
 	if path, err := domaincheck.WriteHTMLLog(os.Getenv("HOME"), reportInput, results, cfg.Now()); err != nil {
 		fmt.Fprintf(stderr, "domain-check: WARN: unable to write HTML log: %v\n", err)
 	} else {
@@ -71,7 +82,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	return 0
 }
 
-func loadDomainsFromArgs(args []string, stdin io.Reader) ([]string, string, error) {
+func loadDomainsFromArgs(ctx context.Context, args []string, stdin io.Reader) ([]string, string, error) {
 	if len(args) == 0 {
 		return nil, "", errors.New("missing domain list")
 	}
@@ -103,21 +114,10 @@ func loadDomainsFromArgs(args []string, stdin io.Reader) ([]string, string, erro
 		if filePath == "" {
 			return nil, "", errors.New("file path must not be empty")
 		}
-		var reader io.Reader
-		if filePath == "-" {
-			if stdin == nil {
-				return nil, "", errors.New("stdin is unavailable")
-			}
-			reader = stdin
-		} else {
-			file, err := os.Open(filePath)
-			if err != nil {
-				return nil, "", err
-			}
-			defer file.Close()
-			reader = file
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
 		}
-		domains, err := domaincheck.ParseDomainsFromReader(reader)
+		domains, err := readDomainsCancelable(ctx, filePath, stdin)
 		if err != nil {
 			return nil, "", err
 		}
@@ -135,6 +135,65 @@ func loadDomainsFromArgs(args []string, stdin io.Reader) ([]string, string, erro
 		return nil, "", err
 	}
 	return domains, domaincheck.SummarizeReportInput("", args[0], domains), nil
+}
+
+func readDomainsCancelable(ctx context.Context, filePath string, stdin io.Reader) ([]string, error) {
+	type readResult struct {
+		domains []string
+		err     error
+	}
+	resultCh := make(chan readResult, 1)
+	var openedFileMu sync.Mutex
+	var openedFile *os.File
+	var canceled atomic.Bool
+
+	go func() {
+		var reader io.Reader
+		if filePath == "-" {
+			if stdin == nil {
+				resultCh <- readResult{err: errors.New("stdin is unavailable")}
+				return
+			}
+			reader = stdin
+		} else {
+			file, err := os.Open(filePath)
+			if err != nil {
+				resultCh <- readResult{err: err}
+				return
+			}
+			openedFileMu.Lock()
+			if canceled.Load() {
+				openedFileMu.Unlock()
+				_ = file.Close()
+				resultCh <- readResult{err: ctx.Err()}
+				return
+			}
+			openedFile = file
+			openedFileMu.Unlock()
+			defer file.Close()
+			reader = file
+		}
+		domains, err := domaincheck.ParseDomainsFromReader(reader)
+		resultCh <- readResult{domains: domains, err: err}
+	}()
+
+	select {
+	case res := <-resultCh:
+		return res.domains, res.err
+	case <-ctx.Done():
+		canceled.Store(true)
+		openedFileMu.Lock()
+		if openedFile != nil {
+			_ = openedFile.Close()
+		}
+		openedFileMu.Unlock()
+		if filePath == "-" {
+			if closer, ok := stdin.(io.Closer); ok && stdin != os.Stdin {
+				_ = closer.Close()
+			}
+		}
+		return nil, ctx.Err()
+	}
 }
 
 func outputColorEnabled(file *os.File) bool {

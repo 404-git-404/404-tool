@@ -55,6 +55,7 @@ jobs:
             tests/readme-commands-test.sh
             .github/scripts/ci-fetch.sh
             .github/scripts/ci-required-checks.sh
+            .github/scripts/install-go.sh
             .github/scripts/release-checks.sh
             .github/scripts/readme-commands.sh
             .github/scripts/release-notes.sh
@@ -90,6 +91,7 @@ jobs:
             tests/reinstall-test.sh \
             tests/release-checks-test.sh \
             tests/readme-commands-test.sh \
+            .github/scripts/install-go.sh \
             .github/scripts/release-checks.sh \
             .github/scripts/readme-commands.sh \
             .github/scripts/release-notes.sh \
@@ -283,6 +285,7 @@ jobs:
             tests/readme-commands-test.sh \
             .github/scripts/ci-fetch.sh \
             .github/scripts/ci-required-checks.sh \
+            .github/scripts/install-go.sh \
             .github/scripts/release-checks.sh \
             .github/scripts/readme-commands.sh \
             .github/scripts/release-notes.sh \
