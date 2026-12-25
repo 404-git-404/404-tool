@@ -272,5 +272,37 @@ if compgen -G "$install_work/runner-bad/install-go.*" >/dev/null; then
   rm -rf -- "$install_work"
   fail 'install-go.sh left temporary work directory behind on failure'
 fi
+
+# A pre-existing go binary in RUNNER_TEMP/go must never be executed or trusted to bypass SHA-256.
+mkdir -p "$install_work/runner-pre/go/bin"
+cat >"$install_work/runner-pre/go/bin/go" <<PREGO
+#!/usr/bin/env bash
+touch "$install_work/preexisting-executed"
+echo 'go1.26.12'
+PREGO
+chmod +x "$install_work/runner-pre/go/bin/go"
+
+pre_tamper_rc=0
+PATH="$install_work/bin:$PATH" \
+  RUNNER_TEMP="$install_work/runner-pre" \
+  GITHUB_PATH="$install_work/github_path_pre_bad" \
+  INSTALL_GO_FIXTURE_FILE="$install_work/go-tampered.tar.gz" \
+  bash "$install_work/scripts/install-go.sh" >"$install_work/pre_bad.out" 2>"$install_work/pre_bad.err" || pre_tamper_rc=$?
+(( pre_tamper_rc != 0 )) || { rm -rf -- "$install_work"; fail 'install-go.sh bypassed SHA-256 using pre-existing go binary'; }
+[[ ! -e "$install_work/preexisting-executed" ]] || { rm -rf -- "$install_work"; fail 'install-go.sh executed untrusted pre-existing go binary'; }
+[[ ! -s "$install_work/github_path_pre_bad" ]] || { rm -rf -- "$install_work"; fail 'install-go.sh modified GITHUB_PATH on tampered pre-existing run'; }
+
+PATH="$install_work/bin:$PATH" \
+  RUNNER_TEMP="$install_work/runner-pre" \
+  GITHUB_PATH="$install_work/github_path_pre_ok" \
+  INSTALL_GO_FIXTURE_FILE="$install_work/go-fixture.tar.gz" \
+  bash "$install_work/scripts/install-go.sh" >"$install_work/pre_ok.out" 2>"$install_work/pre_ok.err" || {
+    cat "$install_work/pre_ok.out" "$install_work/pre_ok.err" >&2
+    rm -rf -- "$install_work"
+    fail 'install-go.sh failed to replace pre-existing go with verified archive'
+  }
+[[ ! -e "$install_work/preexisting-executed" ]] || { rm -rf -- "$install_work"; fail 'install-go.sh executed pre-existing go instead of replacing it'; }
+grep -Fq 'go version go1.26.12 linux/amd64' "$install_work/pre_ok.out" || { rm -rf -- "$install_work"; fail 'install-go.sh did not run verified go binary after replacement'; }
+grep -Fxq "$install_work/runner-pre/go/bin" "$install_work/github_path_pre_ok" || { rm -rf -- "$install_work"; fail 'install-go.sh did not append GITHUB_PATH after replacement'; }
 rm -rf -- "$install_work"
 echo 'PASS: pinned Go installer SHA-256 verification and tamper rejection'

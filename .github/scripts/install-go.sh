@@ -15,14 +15,6 @@ target_root=${RUNNER_TEMP:-}
 }
 dest="$target_root/go"
 
-if [[ -x "$dest/bin/go" ]] && [[ "$("$dest/bin/go" env GOVERSION 2>/dev/null || true)" == "go${GO_VERSION}" ]]; then
-  if [[ -n "${GITHUB_PATH:-}" ]]; then
-    printf '%s\n' "$dest/bin" >>"$GITHUB_PATH"
-  fi
-  "$dest/bin/go" version
-  exit 0
-fi
-
 work=$(mktemp -d "${target_root}/install-go.XXXXXXXX")
 cleanup() { rm -rf -- "$work"; }
 trap cleanup EXIT
