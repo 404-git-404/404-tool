@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016,SC2030,SC2031,SC2034,SC2317,SC2329
+# shellcheck disable=SC2016,SC2030,SC2031,SC2034,SC2153,SC2317,SC2329
 
 set -Eeuo pipefail
 
@@ -971,13 +971,13 @@ assert_preference() {
   local tcp_score=$2
   local udp_score=$3
   local status=$4
-  local labels=$5
+  local label_list=$5
   local description=$6
 
   TCP_SCORE=$tcp_score
   UDP_SCORE=$udp_score
   STATUS=$status
-  LABELS=$labels
+  LABELS=$label_list
   choose_preferred_transport
   assert_equal "$expected" "$PREFERRED" "$description"
 }
