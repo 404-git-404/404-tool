@@ -164,7 +164,7 @@ rejects 'unknown command' bash "$checks" publish v0.1.0
 bash "$repo/.github/scripts/release-notes.sh" v1.2.3 "$repo/README.md" >"$work/notes"
 [[ "$(grep -c 'releases/download/v1.2.3' "$work/notes")" == 2 ]] || fail 'notes must pin both commands to the tag'
 if grep -Fq 'latest' "$work/notes"; then fail 'notes still point at latest'; fi
-grep -Fxq 'Files: debian-init.sh, alpine-init.sh, SHA256SUMS (sha256sum format).' "$work/notes" || fail 'notes list the wrong assets'
+grep -Fxq 'Files: debian-init.sh, alpine-init.sh, domain-check-linux-amd64, domain-check-linux-arm64, SHA256SUMS (sha256sum format).' "$work/notes" || fail 'notes list the wrong assets'
 if bash "$repo/.github/scripts/release-notes.sh" 'v1.2' "$repo/README.md" >/dev/null 2>&1; then fail 'notes accepted a bad tag'; fi
 printf '```sh\necho no download url here\n```\n' >"$work/bad-readme"
 if bash "$repo/.github/scripts/release-notes.sh" v1.2.3 "$work/bad-readme" >/dev/null 2>&1; then fail 'notes accepted a command that cannot be pinned'; fi
@@ -180,19 +180,21 @@ publish_line=$(grep -n '^  publish:' "$workflow" | cut -d: -f1)
 write_line=$(grep -n 'contents: write' "$workflow" | cut -d: -f1)
 [[ -n "$publish_line" && "$write_line" -gt "$publish_line" ]] || fail 'contents: write must belong to the publish job'
 if grep -Eq '(id-token|packages|actions|pull-requests|issues):\s*write' "$workflow"; then fail 'release.yml has an unexpected write permission'; fi
-grep -Fq 'needs: [verify-tag, shell-checks, smartdns-checks]' "$workflow" || fail 'publish must wait for every check'
+grep -Fq 'needs: [verify-tag, shell-checks, smartdns-checks, domain-check-checks]' "$workflow" || fail 'publish must wait for every check'
 grep -Fq 'uses: ./.github/workflows/shellcheck.yml' "$workflow" || fail 'release.yml must call shellcheck.yml'
 grep -Fq 'uses: ./.github/workflows/smartdns-pinned.yml' "$workflow" || fail 'release.yml must call smartdns-pinned.yml'
+grep -Fq 'uses: ./.github/workflows/domain-check-go.yml' "$workflow" || fail 'release.yml must call domain-check-go.yml'
 grep -Eq '^\s+workflow_call:' "$called" || fail 'shellcheck.yml must support workflow_call'
 grep -Eq '^\s+workflow_call:' "$repo/.github/workflows/smartdns-pinned.yml" || fail 'smartdns-pinned.yml must support workflow_call'
+grep -Eq '^\s+workflow_call:' "$repo/.github/workflows/domain-check-go.yml" || fail 'domain-check-go.yml must support workflow_call'
 for gate in tag-format tag-matches-head on-main versions release-absent latest-newer; do
   grep -Eq "release-checks.sh $gate" "$workflow" || fail "release.yml does not run the $gate gate"
 done
 grep -Fq 'release-checks.sh versions "$TAG" dist' "$workflow" || fail 'the packaged files are not version-checked'
 grep -Fq 'release-checks.sh on-main HEAD origin/main' "$workflow" || fail 'the checked-out commit must be tested for being on main'
 grep -Fxq '          cp debian-init.sh alpine-init.sh dist/' "$workflow" || fail 'wrong scripts in Release packaging'
-grep -Fxq '          sha256sum debian-init.sh alpine-init.sh > SHA256SUMS' "$workflow" || fail 'wrong scripts in Release checksum manifest'
-grep -Fxq "            dist/debian-init.sh dist/alpine-init.sh dist/SHA256SUMS \\" "$workflow" || fail 'wrong Release attachments'
+grep -Fxq '          sha256sum debian-init.sh alpine-init.sh domain-check-linux-amd64 domain-check-linux-arm64 > SHA256SUMS' "$workflow" || fail 'wrong scripts in Release checksum manifest'
+grep -Fxq "            dist/debian-init.sh dist/alpine-init.sh dist/domain-check-linux-amd64 dist/domain-check-linux-arm64 dist/SHA256SUMS \\" "$workflow" || fail 'wrong Release attachments'
 # One repository-wide, serial queue; nothing is ever cancelled mid-publish.
 [[ "$(awk '/^concurrency:/{getline a; getline b; print a "|" b; exit}' "$workflow")" == '  group: release|  cancel-in-progress: false' ]] ||
   fail 'concurrency must be group release with cancel-in-progress: false'

@@ -1,0 +1,56 @@
+name: Domain check Go
+
+# Tag pushes are checked through release.yml, which calls this workflow before publishing.
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Go format, test, race, vet and static build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        # actions/checkout v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+
+      - name: Set up Go
+        # actions/setup-go v6.5.0
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.x'
+          cache: false
+
+      - name: Format check
+        run: test -z "$(gofmt -l cmd internal)"
+
+      - name: Test
+        run: go test ./...
+
+      - name: Race test
+        run: CGO_ENABLED=1 go test -race ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build and verify static Linux binaries
+        run: |
+          mkdir -p dist
+          version=v0.0.0-test
+          commit=0123456789abcdef
+          build_date=2026-08-14T00:00:00Z
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -buildvcs=false -trimpath \
+              -ldflags="-s -w -X main.version=$version -X main.commit=$commit -X main.buildDate=$build_date" \
+              -o "dist/domain-check-linux-$arch" ./cmd/domain-check
+          done
+          file dist/domain-check-linux-* | tee /tmp/domain-check-file
+          test "$(grep -c 'ELF 64-bit.*statically linked' /tmp/domain-check-file)" -eq 2
+          test "$(./dist/domain-check-linux-amd64 --version)" = \
+            'domain-check Go v0.0.0-test (commit 0123456789abcdef, built 2026-08-14T00:00:00Z)'

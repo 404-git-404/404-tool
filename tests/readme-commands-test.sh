@@ -11,6 +11,7 @@ set -Eeuo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 readonly OFFICIAL_BASE='https://github.com/404-git-404/404-tool/releases/latest/download'
 readonly -a NAMES=(debian-init.sh alpine-init.sh)
+readonly -a EXTRA_ASSETS=(domain-check-linux-amd64 domain-check-linux-arm64)
 readonly -a FINALS=('bash debian-init.sh' 'sh alpine-init.sh')
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
@@ -65,25 +66,34 @@ run_commands() {
 }
 
 start_server() {
-  local root=$1 index scenario name
+  local root=$1 index scenario name asset
+  local -a all_assets=("${NAMES[@]}" "${EXTRA_ASSETS[@]}")
   mkdir -p "$root"
   for scenario in ok tampered; do
     mkdir "$root/$scenario"
     cp "$repo/debian-init.sh" "$repo/alpine-init.sh" "$root/$scenario/"
   done
+  for asset in "${EXTRA_ASSETS[@]}"; do
+    printf 'fixture-%s\n' "$asset" >"$root/ok/$asset"
+    cp "$root/ok/$asset" "$root/tampered/$asset"
+  done
   for name in "${NAMES[@]}"; do
     mkdir "$root/missing-$name"
     cp "$repo/debian-init.sh" "$repo/alpine-init.sh" "$root/missing-$name/"
+    for asset in "${EXTRA_ASSETS[@]}"; do
+      cp "$root/ok/$asset" "$root/missing-$name/$asset"
+    done
   done
-  (cd "$root/ok" && sha256sum --text "${NAMES[@]}" >SHA256SUMS)
-  grep -Eq '^[0-9a-f]{64}  ' "$root/ok/SHA256SUMS" || fail 'SHA256SUMS is not in the two-space sha256sum format'
+  (cd "$root/ok" && sha256sum --text "${all_assets[@]}" >SHA256SUMS)
+  [[ "$(wc -l <"$root/ok/SHA256SUMS")" -eq 4 ]] || fail 'SHA256SUMS must contain all 4 release assets'
+  [[ "$(grep -Ec '^[0-9a-f]{64}  ' "$root/ok/SHA256SUMS")" -eq 4 ]] || fail 'SHA256SUMS is not in the two-space sha256sum format'
   # The scripts change after SHA256SUMS was made.
   cp "$root/ok/SHA256SUMS" "$root/tampered/SHA256SUMS"
   for name in "${NAMES[@]}"; do printf '\n# tampered\n' >>"$root/tampered/$name"; done
   for index in "${!NAMES[@]}"; do
     name=${NAMES[$index]}
     grep -v " $name\$" "$root/ok/SHA256SUMS" >"$root/missing-$name/SHA256SUMS"
-    [[ "$(wc -l <"$root/missing-$name/SHA256SUMS")" -eq 1 ]] || fail "could not drop the $name line"
+    [[ "$(wc -l <"$root/missing-$name/SHA256SUMS")" -eq 3 ]] || fail "could not drop the $name line"
   done
   python3 -I - "$root" "$root/port" >"$root/server.log" 2>&1 <<'PY' &
 import http.server, os, sys

@@ -10,10 +10,11 @@
 - 初始化流程允许安装但不启动 sing-box，安装、配置并启动 SmartDNS，以及安装 Cloudflare 8443 UFW 更新工具。
 - 第一阶段不得写入 sing-box 业务 JSON，不得创建 Reality、Hysteria2 或其他代理节点，不得申请或部署证书，不得配置 Cloudflare Tunnel 或 CF-WS，也不得写入节点 UUID、密码、私钥、Token、真实域名或服务器信息。
 - 修改普通 Bash 脚本后必须运行 `bash -n` 和 ShellCheck；`alpine-init.sh` 使用 `sh -n` 和 `shellcheck -s sh`。
+- 修改 Go 代码后必须运行 `gofmt -l cmd internal`（输出为空）、`go test -race ./...` 和 `go vet ./...`。
 - README 只保留 Debian、Alpine 两段可复制命令，不加任何说明或标题。
 - 不得无理由增加依赖，也不要过早拆分大量文件。
 - 整个仓库只有一个版本号，写在 `debian-init.sh`、`alpine-init.sh` 的 `SCRIPT_VERSION` 常量里，两处必须一致。
-- 发布流程：修改两个脚本里的版本号 → PR → 合并 → 在 main 上打 `vX.Y.Z` 标签 → `release.yml` 自动检查并发布 Release，附件为 `debian-init.sh`、`alpine-init.sh` 和 `SHA256SUMS`。README 一键命令始终下载最新 Release 并校验 `SHA256SUMS`。
+- 发布流程：修改两个脚本里的版本号 → PR → 合并 → 在 main 上打 `vX.Y.Z` 标签 → `release.yml` 自动检查并发布 Release，附件为 `debian-init.sh`、`alpine-init.sh`、`domain-check-linux-amd64`、`domain-check-linux-arm64` 和 `SHA256SUMS`。README 一键命令始终下载最新 Release 并校验 `SHA256SUMS`。
 - AI 不得自行打标签或创建 Release，除非用户在对话里明确要求打哪个版本。
 - 已发布的版本不得修改或删除，有问题就发新的版本号。
 - 对外下载必须先校验再使用：固定哈希或指纹，或严格的格式与数量检查；校验失败时保留现状并警告。新增下载地址要同步更新校验和测试。
