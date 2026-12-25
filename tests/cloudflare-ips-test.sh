@@ -9,7 +9,7 @@ trap 'rm -rf -- "$work"' EXIT
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 
 mkdir "$work/bin" "$work/fixtures"
-export STUB_BIN="$work/bin" FIXTURES="$work/fixtures" UFW_LOG="$work/ufw.log"
+export STUB_BIN="$work/bin" FIXTURES="$work/fixtures" UFW_LOG="$work/ufw.log" UFW_LOCK_FILE="$work/404-ufw.lock"
 # A test machine without python3 on PATH (for example Git Bash on Windows) may offer python.
 if ! python3 -c 'import ipaddress' 2>/dev/null; then
   python_path=$(command -v python) || fail 'python3 is required'
@@ -148,5 +148,28 @@ run 'non-ASCII bytes' fail "$good_v4"$'\n\xc3\xa9' "$good_v6"
 # The pre-existing managed rules survive an invalid download: no delete is ever issued.
 run 'invalid download keeps old rules' fail '<html>' "$good_v6"
 if grep -Fq 'delete' "$UFW_LOG"; then fail 'a managed rule was deleted'; fi
+
+# Shared UFW lock (P0-1): CF 8443 refresh waits on UFW_LOCK_FILE and releases it after UFW updates.
+if command -v flock >/dev/null 2>&1; then
+  rm -f "$UFW_LOCK_FILE"
+  printf '%s\n' "$good_v4" >"$FIXTURES/v4"
+  printf '%s\n' "$good_v6" >"$FIXTURES/v6"
+  : >"$UFW_LOG"
+  (
+    exec 7>"$UFW_LOCK_FILE"
+    flock 7
+    sleep 1
+  ) &
+  holder_pid=$!
+  sleep 0.2
+  bash "$work/tool" >"$work/lock.out" 2>"$work/lock.err"
+  wait "$holder_pid"
+  grep -q '^allow' "$UFW_LOG" || fail 'CF 8443 refresh did not update UFW after waiting for lock'
+  # Lock must be released once the tool exits.
+  exec 7>"$UFW_LOCK_FILE"
+  flock -n 7 || fail 'CF 8443 tool did not release UFW_LOCK_FILE'
+  flock -u 7
+  exec 7>&-
+fi
 
 echo 'PASS: Cloudflare IP lists are validated before UFW is touched'

@@ -343,4 +343,118 @@ grep -Fq 'lock-acquired' "$lock_trace" || fail 'dependency install did not acqui
 grep -Fq 'wait-pm' "$lock_trace" || fail 'dependency install did not wait for package manager'
 grep -Fq 'apt:0022:l:none:update' "$lock_trace" || fail 'dependency install missing umask 022 / NEEDRESTART_MODE=l / APT_LISTCHANGES_FRONTEND=none'
 
+# 7. P1-4: Outer wrapper forwards SIGTERM to child, waits for child cleanup, cleans PB_TMP_DIR,
+#    and preserves piped stdin into the child.
+sig_marker="$work/child-term-cleaned"
+sig_ready="$work/child-ready"
+(
+  # shellcheck disable=SC1091
+  source "$work/installer"
+  trap - EXIT ERR HUP INT TERM
+  protocol_benchmark_source() {
+    cat <<CHILD
+#!/usr/bin/env bash
+cleanup_child() {
+  sleep 0.2
+  echo cleaned >"$sig_marker"
+  exit 130
+}
+trap cleanup_child TERM
+echo ready >"$sig_ready"
+while true; do sleep 0.1; done
+CHILD
+  }
+  run_embedded_protocol_benchmark
+) &
+wrapper_pid=$!
+for _ in {1..40}; do
+  [[ -f "$sig_ready" ]] && break
+  sleep 0.1
+done
+[[ -f "$sig_ready" ]] || fail 'P1-4 child did not become ready'
+kill -TERM "$wrapper_pid"
+set +e
+wait "$wrapper_pid"
+sig_rc=$?
+set -e
+(( sig_rc != 0 )) || fail 'P1-4 wrapper exited 0 on SIGTERM'
+[[ -f "$sig_marker" ]] || fail 'P1-4 wrapper did not forward SIGTERM and wait for child cleanup'
+
+stdin_out=$(printf 'piped-answer\n' | (
+  # shellcheck disable=SC1091
+  source "$work/installer"
+  trap - EXIT ERR HUP INT TERM
+  protocol_benchmark_source() {
+    cat <<'CHILD'
+#!/usr/bin/env bash
+IFS= read -r line
+printf 'GOT:%s\n' "$line"
+CHILD
+  }
+  run_embedded_protocol_benchmark
+))
+[[ "$stdin_out" == 'GOT:piped-answer' ]] || fail "P1-4 stdin was not preserved: $stdin_out"
+
+# 8. P1-5: APT failure in ensure_protocol_benchmark_dependencies propagates non-zero even under ||
+#    and never falls through; newly installed active iperf3.service fails verification;
+#    CLI mode helper skips --help/--history and selects server/client accurately.
+(
+  # shellcheck disable=SC1091
+  source "$work/installer"
+  trap - EXIT ERR HUP INT TERM
+  acquire_lock() { :; }
+  wait_for_package_manager() { :; }
+  policy_rc_d_block() { :; }
+  policy_rc_d_restore() { :; }
+  PB_MISSING_PKGS=(iperf3)
+  apt_get() { return 1; }
+  dep_rc=0
+  ( set -Eeuo pipefail; pb_install_deps_worker ) || dep_rc=$?
+  (( dep_rc != 0 )) || fail 'P1-5 APT failure did not propagate non-zero from worker'
+
+  apt_get() { return 0; }
+  systemctl() {
+    case "$1" in
+      is-active) return 0 ;;
+      *) return 0 ;;
+    esac
+  }
+  dep_rc=0
+  ( set -Eeuo pipefail; pb_install_deps_worker ) || dep_rc=$?
+  (( dep_rc != 0 )) || fail 'P1-5 active iperf3.service after install was not rejected'
+
+  [[ "$(pb_cli_dep_mode --help)" == skip ]] || fail 'pb_cli_dep_mode --help'
+  [[ "$(pb_cli_dep_mode --history 192.0.2.1)" == skip ]] || fail 'pb_cli_dep_mode --history'
+  [[ "$(pb_cli_dep_mode --unknown-flag)" == skip ]] || fail 'pb_cli_dep_mode --unknown-flag'
+  [[ "$(pb_cli_dep_mode --server --port 54321)" == server ]] || fail 'pb_cli_dep_mode --server'
+  [[ "$(pb_cli_dep_mode 192.0.2.1 --port 54321)" == client ]] || fail 'pb_cli_dep_mode client'
+) || fail 'P1-5 dependency failure propagation and CLI mode detection failed'
+
+# 9. P1-7 & P1-9: 64-bit integer wrap-around rejected in outer validators; trailing-slash and
+#    parent-component symlinks rejected in pb_scan_history_peers / pb_has_valid_baseline.
+(
+  # shellcheck disable=SC1091
+  source "$work/installer"
+  trap - EXIT ERR HUP INT TERM
+  if pb_uint_in_range '18446744073709606000' 49152 65535; then
+    fail 'P1-7 pb_uint_in_range accepted 64-bit wrap-around port'
+  fi
+  if pb_uint_in_range '18446744073709551617' 0 3; then
+    fail 'P1-7 pb_uint_in_range accepted 64-bit wrap-around menu choice'
+  fi
+  pb_uint_in_range '000054321' 49152 65535 || fail 'P1-7 leading-zero valid port rejected'
+  [[ "$(pb_normalize_uint '000054321')" == '54321' ]] || fail 'pb_normalize_uint failed'
+
+  mkdir -p "$work/real-parent/history"
+  ln -s "$work/real-parent" "$work/sym-parent"
+  PROTOCOL_BENCHMARK_STATE_DIR="$work/sym-parent/"
+  scan_rc=0
+  pb_scan_history_peers || scan_rc=$?
+  [[ "$scan_rc" == 2 ]] || fail "P1-9 trailing-slash symlink state dir not rejected (rc=$scan_rc)"
+  PROTOCOL_BENCHMARK_STATE_DIR="$work/sym-parent/nested"
+  scan_rc=0
+  pb_scan_history_peers || scan_rc=$?
+  [[ "$scan_rc" == 2 ]] || fail "P1-9 parent-component symlink state dir not rejected (rc=$scan_rc)"
+) || fail 'P1-7/P1-9 outer validator and symlink tests failed'
+
 echo 'PASS: menu [0-11], [10] loop, [11] interactive flows, strict validation, CLI passthrough, lock isolation'

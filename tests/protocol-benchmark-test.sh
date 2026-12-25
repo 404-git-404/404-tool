@@ -26,6 +26,7 @@ readonly BENCHMARK_SCRIPT="$TEST_TEMP_DIR/protocol-benchmark.sh"
 ) >"$BENCHMARK_SCRIPT"
 bash -n "$BENCHMARK_SCRIPT"
 
+export UFW_LOCK_FILE="$TEST_TEMP_DIR/404-ufw.lock"
 export PROTOCOL_BENCHMARK_SOURCE_ONLY=1
 # shellcheck disable=SC1090
 source "$BENCHMARK_SCRIPT"
@@ -136,8 +137,10 @@ reset_fixture() {
   CONFIDENCE='NONE'
   RECOMMENDATION_CONFIDENCE='NONE'
   FIREWALL_RULE_ADDED=false
+  FIREWALL_CLEANUP_PENDING=false
   FIREWALL_COMMENT=''
   FIREWALL_STATUS='unchanged'
+  UFW_LOCK_HELD=false
   UFW_COMMAND=()
 }
 
@@ -410,10 +413,48 @@ test_iperf_json_execution() {
     'iperf3 client includes 5000ms connect timeout'
   assert_contains '--foreground --kill-after=3 16 iperf3' "$(sed -n '1p' "$timeout_log")" \
     'iperf3 client is wrapped by bounded outer timeout'
-  assert_contains '-b 10.000M -P 1' "$(sed -n '1p' "$iperf_log")" \
-    'TCP controlled nominal-rate arguments'
+  assert_contains '-b 10000000 -P 1' "$(sed -n '1p' "$iperf_log")" \
+    'TCP controlled nominal-rate uses positive integer bps'
   assert_contains '-u -R' "$(sed -n '2p' "$iperf_log")" \
     'UDP reverse direction arguments'
+
+  # P1-6 tiny bandwidth must never round to -b 0, and multi-stream reserves per_stream_bps * streams
+  reset_fixture
+  : >"$iperf_log"
+  TEMP_DIR="$TEST_TEMP_DIR"
+  RESULT_FILE="$TEST_TEMP_DIR/results.tsv"
+  NOMINAL_MBPS=0.001
+  PEER=192.0.2.20
+  PORT=55000
+  DURATION=1
+  COOLDOWN=0
+  BUDGET_BYTES=200000000
+  run_controlled_test TCP A_TO_B 5 1 >/dev/null
+  assert_contains '-b 50 -P 1' "$(sed -n '1p' "$iperf_log")" \
+    'tiny 0.001 Mbps bandwidth at 5 percent passes positive integer -b 50'
+  NOMINAL_MBPS=0.000001
+  run_controlled_test TCP A_TO_B 5 1 >/dev/null
+  assert_contains '-b 1 -P 1' "$(sed -n '2p' "$iperf_log")" \
+    'sub-bps bandwidth clamps to minimum -b 1 and never -b 0'
+  assert_not_contains '-b 0 ' "$(cat "$iperf_log")" \
+    'iperf3 is never invoked with unlimited -b 0'
+
+  # Multi-stream (-P 2) reserves 2x budget (10 Mbps * 2 streams * 1s / 8 * 1.10 = 2,750,000 bytes)
+  reset_fixture
+  TEMP_DIR="$TEST_TEMP_DIR"
+  RESULT_FILE="$TEST_TEMP_DIR/results.tsv"
+  NOMINAL_MBPS=100
+  PEER=192.0.2.20
+  PORT=55000
+  DURATION=1
+  COOLDOWN=0
+  BUDGET_BYTES=2000000
+  local multi_rc=0
+  run_controlled_test TCP A_TO_B 10 2 >/dev/null || multi_rc=$?
+  assert_equal "$TEST_RESULT_BUDGET_DENIED" "$multi_rc" \
+    '2-stream test denies budget when only 1-stream bytes remain'
+  assert_equal 'true' "$BUDGET_LIMITED" \
+    '2-stream budget denial marks BUDGET_LIMITED'
 
   # P1-6 negative TCP retransmits clamped to 0, P1-7 non-numeric PING_AVG cleared
   reset_fixture
@@ -1352,9 +1393,11 @@ rules_file="$case_dir/rules"
 log_file="$case_dir/log"
 : >"$rules_file"
 : >"$log_file"
-if [[ "$scenario" == existing ]]; then
+if [[ "$scenario" == existing || "$scenario" == broad-port ]]; then
   printf '[ 1] %s/tcp ALLOW IN Anywhere # user-rule\n' "$port" >>"$rules_file"
   printf '[ 2] 22/tcp ALLOW IN Anywhere # ssh-rule\n' >>"$rules_file"
+elif [[ "$scenario" == broad-range ]]; then
+  printf '[ 1] 49152:65535/tcp ALLOW IN Anywhere # range-rule\n' >>"$rules_file"
 fi
 is_root() { return 0; }
 command_exists() {
@@ -1631,8 +1674,20 @@ ufw() {
     fi
     return 0
   fi
+  if [[ "$*" == 'status verbose' ]]; then
+    if [[ "$scenario" == default-allow ]]; then
+      printf 'Status: active\nDefault: allow (incoming), allow (outgoing), disabled (routed)\n'
+    else
+      printf 'Status: active\nDefault: deny (incoming), allow (outgoing), disabled (routed)\n'
+    fi
+    return 0
+  fi
   if [[ "$*" == 'status numbered' ]]; then
-    [[ "$scenario" == verify-fail ]] || cat "$rules_file"
+    if [[ "$scenario" == verify-fail ]]; then
+      sed 's|/udp|/icmp|g' "$rules_file"
+    else
+      cat "$rules_file"
+    fi
     return 0
   fi
   if [[ "$1" == --force && "$2" == delete ]]; then
@@ -1760,7 +1815,22 @@ EOF
   set -e
   assert_false 'tcp-fail is a hard setup failure' test "$status" -eq 0
   assert_not_contains '--force delete' "$(cat "$case_dir/log")" \
-    'failed first rule does not mark FIREWALL_RULE_ADDED or invoke delete'
+    'failed first rule issues no UFW delete and never falls back to spec delete'
+
+  # P1-3: --allow-peer refuses when UFW default incoming is allow or broad/range port rule exists
+  for scenario in default-allow broad-port broad-range; do
+    case_dir="$TEST_TEMP_DIR/ufw-$scenario"
+    mkdir -p "$case_dir"
+    set +e
+    output=$(bash "$helper" "$BENCHMARK_SCRIPT" "$scenario" 55013 192.0.2.8 "$case_dir" 2>&1)
+    status=$?
+    set -e
+    assert_false "--allow-peer refuses $scenario" test "$status" -eq 0
+    assert_contains '--allow-peer refused' "$output" \
+      "--allow-peer prints explicit refusal for $scenario"
+    assert_not_contains 'prepend allow' "$(cat "$case_dir/log")" \
+      "--allow-peer does not add rules when $scenario blocks restriction"
+  done
 
   for scenario in udp-fail verify-fail missing-udp; do
     case_dir="$TEST_TEMP_DIR/ufw-$scenario"
@@ -1876,6 +1946,8 @@ timeout() {
 }
 
 sleep() { :; }
+port_is_listening() { return 1; }
+wait_for_server_listener_ready() { return 0; }
 setup_firewall() {
   FIREWALL_STATUS='temporary TCP/UDP allow added (test)'
   FIREWALL_RULE_ADDED=true
@@ -2674,8 +2746,174 @@ test_history_persistence_and_schema
 test_history_peer_keys_and_cli
 test_history_display_and_retention
 test_history_modes_are_read_only
+test_pr2_fix_regressions() {
+  local output status
+
+  # P0-2: cleanup_firewall never falls back to spec-based delete when no commented rules exist
+  local spec_log="$TEST_TEMP_DIR/no-spec-delete.log"
+  : >"$spec_log"
+  (
+    ufw() {
+      if [[ "$*" == 'status numbered' ]]; then
+        printf '[ 1] 55099/tcp ALLOW IN Anywhere\n'
+      else
+        printf '%s\n' "$*" >>"$spec_log"
+      fi
+    }
+    FIREWALL_CLEANUP_PENDING=true
+    FIREWALL_RULE_ADDED=false
+    PORT=55099
+    ALLOW_PEER=''
+    FIREWALL_COMMENT='protocol-benchmark-never-added'
+    cleanup_firewall
+  )
+  assert_equal '0' "$(wc -l <"$spec_log" | tr -d ' ')" \
+    'cleanup_firewall never deletes uncommented pre-existing rules via spec fallback'
+
+  # P0-1: setup_firewall acquires and immediately releases shared UFW_LOCK_FILE
+  if command -v flock >/dev/null 2>&1; then
+    local lock_file="$TEST_TEMP_DIR/shared-ufw.lock"
+    (
+      UFW_LOCK_FILE=$lock_file
+      is_root() { return 0; }
+      command_exists() { [[ "$1" == ufw || "$1" == flock ]] || command -v "$1" >/dev/null 2>&1; }
+      ufw() {
+        case "$*" in
+          status) printf 'Status: active\n' ;;
+          'status numbered')
+            printf '[ 1] 55098/tcp ALLOW IN Anywhere # %s\n' "$FIREWALL_COMMENT"
+            printf '[ 2] 55098/udp ALLOW IN Anywhere # %s\n' "$FIREWALL_COMMENT"
+            ;;
+          *) return 0 ;;
+        esac
+      }
+      PORT=55098
+      ALLOW_PEER=''
+      setup_firewall
+      exec 7>"$lock_file"
+      flock -n 7 || exit 88
+      flock -u 7
+      exec 7>&-
+      FIREWALL_RULE_ADDED=false
+      FIREWALL_CLEANUP_PENDING=false
+    )
+    assert_equal '0' "$?" 'setup_firewall releases UFW_LOCK_FILE immediately after adding rules'
+  fi
+
+  # P1-2: occupied TCP or UDP port fails before setup_firewall is called
+  local fw_called="$TEST_TEMP_DIR/fw-called"
+  rm -f "$fw_called"
+  set +e
+  output=$(bash -c '
+    export PROTOCOL_BENCHMARK_SOURCE_ONLY=1
+    source "$1"
+    MODE=server; PORT=55200; SERVER_WAIT=30
+    ss() { printf "udp UNCONN 0 0 0.0.0.0:55200 0.0.0.0:*\n"; }
+    setup_firewall() { : >"$2"; }
+    run_server
+  ' _ "$BENCHMARK_SCRIPT" "$fw_called" 2>&1)
+  status=$?
+  set -e
+  assert_false 'occupied UDP port refuses to start server' test "$status" -eq 0
+  assert_contains 'already in use' "$output" 'occupied port reports clear error'
+  assert_false 'occupied port never opens UFW' test -e "$fw_called"
+
+  # P1-2: bind failure on iperf3 start refuses to open UFW
+  rm -f "$fw_called"
+  set +e
+  output=$(bash -c '
+    export PROTOCOL_BENCHMARK_SOURCE_ONLY=1
+    source "$1"
+    MODE=server; PORT=55201; SERVER_WAIT=30
+    port_is_listening() { return 1; }
+    timeout() { printf "{\"error\":\"unable to start listener for connections: Address already in use\"}\n"; return 1; }
+    setup_firewall() { : >"$2"; }
+    run_server
+  ' _ "$BENCHMARK_SCRIPT" "$fw_called" 2>&1)
+  status=$?
+  set -e
+  assert_false 'iperf3 bind failure exits non-zero' test "$status" -eq 0
+  assert_contains 'failed to bind port 55201' "$output" 'bind failure prints clear message'
+  assert_false 'iperf3 bind failure never opens UFW' test -e "$fw_called"
+
+  # P1-3: empty --allow-peer value is rejected
+  assert_false 'empty --allow-peer value is rejected' bash -c '
+    export PROTOCOL_BENCHMARK_SOURCE_ONLY=1
+    source "$1"
+    parse_args --server --allow-peer ""
+  ' _ "$BENCHMARK_SCRIPT"
+
+  # P1-7: 64-bit integer wrap-around (2^64 + 54384 = 18446744073709606000) is rejected
+  assert_false '64-bit wrap-around port rejected' validate_port '18446744073709606000'
+  assert_false '64-bit wrap-around --server-wait rejected' bash -c '
+    export PROTOCOL_BENCHMARK_SOURCE_ONLY=1
+    source "$1"
+    parse_args --server --server-wait 18446744073709551716
+  ' _ "$BENCHMARK_SCRIPT"
+  assert_false '64-bit wrap-around --limit rejected' bash -c '
+    export PROTOCOL_BENCHMARK_SOURCE_ONLY=1
+    source "$1"
+    parse_args --history 192.0.2.1 --limit 18446744073709551636
+  ' _ "$BENCHMARK_SCRIPT"
+
+  # P1-8: read_answer falls back to stdin when there is no controlling terminal
+  if command -v setsid >/dev/null 2>&1; then
+    output=$(printf '4\n' | setsid -w bash -c '
+      export PROTOCOL_BENCHMARK_SOURCE_ONLY=1
+      source "$1"
+      choose_bandwidth 2>/dev/null
+      printf "%s" "$NOMINAL_MBPS"
+    ' _ "$BENCHMARK_SCRIPT")
+    assert_equal '1000' "$output" 'read_answer reads piped stdin when no controlling terminal exists'
+  fi
+
+  # P1-9: trailing slash symlink and parent-component symlink are rejected
+  local real_dir="$TEST_TEMP_DIR/real-state-dir"
+  local sym_dir="$TEST_TEMP_DIR/sym-state-dir"
+  mkdir -p "$real_dir"
+  ln -s "$real_dir" "$sym_dir"
+  assert_false 'ensure_baseline_directory rejects trailing-slash symlink' bash -c '
+    export PROTOCOL_BENCHMARK_SOURCE_ONLY=1
+    source "$1"
+    PROTOCOL_BENCHMARK_STATE_DIR="$2/"
+    ensure_baseline_directory
+  ' _ "$BENCHMARK_SCRIPT" "$sym_dir"
+  assert_false 'ensure_baseline_directory rejects symlink parent component' bash -c '
+    export PROTOCOL_BENCHMARK_SOURCE_ONLY=1
+    source "$1"
+    PROTOCOL_BENCHMARK_STATE_DIR="$2/nested/state"
+    ensure_baseline_directory
+  ' _ "$BENCHMARK_SCRIPT" "$sym_dir"
+  assert_false 'show_history rejects trailing-slash symlink state dir' bash -c '
+    export PROTOCOL_BENCHMARK_SOURCE_ONLY=1
+    source "$1"
+    PROTOCOL_BENCHMARK_STATE_DIR="$2/"
+    PEER=192.0.2.1
+    show_history
+  ' _ "$BENCHMARK_SCRIPT" "$sym_dir"
+
+  # P1-10: history entry with timestamp "Z" is rejected instead of shifting columns
+  local z_state="$TEST_TEMP_DIR/z-ts-state"
+  mkdir -p "$z_state"
+  output=$(bash -c '
+    export PROTOCOL_BENCHMARK_SOURCE_ONLY=1
+    source "$1"
+    PROTOCOL_BENCHMARK_STATE_DIR=$2
+    PEER=z-ts.example
+    dir=$(ensure_history_directory)
+    printf "{\"version\":1,\"timestamp\":\"Z\",\"tcp\":{\"score\":90},\"udp\":{\"score\":91},\"overall\":{\"link_health\":91,\"status\":\"HEALTHY\",\"preferred_transport\":\"EITHER\",\"tags\":\"\"}}" >"$dir/20260810T000000000000002Z.json"
+    printf "{\"version\":1,\"timestamp\":\"2026-08-10T00:00:01Z\",\"tcp\":{\"score\":88},\"udp\":{\"score\":89},\"overall\":{\"link_health\":89,\"status\":\"HEALTHY\",\"preferred_transport\":\"TCP\",\"tags\":\"\"}}" >"$dir/20260810T000000000000001Z.json"
+    show_history 2>&1
+  ' _ "$BENCHMARK_SCRIPT" "$z_state")
+  assert_contains 'Skipping invalid history entry: 20260810T000000000000002Z.json' "$output" \
+    'malformed timestamp "Z" is rejected'
+  assert_contains '2026-08-10 00:00:01   88   89   89 HEALTHY    TCP        none' "$output" \
+    'valid ISO-8601 UTC history row renders with exact column alignment'
+}
+
 test_severe_stage_confirmation
 test_leading_zeros_and_bandwidth_bounds
+test_pr2_fix_regressions
 test_repository_invariants
 
 printf 'PASS: %d protocol benchmark assertions\n' "$TEST_COUNT"

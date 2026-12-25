@@ -20,8 +20,8 @@ fail() {
 }
 
 cleanup() {
-  local container
   local status=$?
+  local container
 
   (( FINAL_STATUS == 0 )) || status=$FINAL_STATUS
   trap - EXIT INT TERM HUP
