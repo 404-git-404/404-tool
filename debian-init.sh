@@ -5999,6 +5999,7 @@ pb_path_has_symlink_component() {
   local path=$1 cur='' seg=''
   local -a parts=()
   local IFS='/'
+  [[ "$path" != *$'\n'* ]] || return 0
   path=$(pb_normalize_dir_path "$path")
   [[ -n "$path" ]] || return 1
   if [[ "$path" == /* ]]; then
@@ -6223,8 +6224,10 @@ pb_collect_missing_deps() {
 }
 
 pb_install_deps_worker() {
-  local TMP_DIR='' POLICY_RC_D_ACTIVE=false LOCK_HELD=false
-  local iperf3_missing=false pkg='' pb_dep_rc=0
+  local iperf3_missing=false pkg='' pb_dep_rc=0 pb_apt_rc=0
+  local active_state='' enabled_state='' active_rc=0 enabled_rc=0
+  POLICY_RC_D_ACTIVE=false
+  LOCK_HELD=false
   TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/vps-init-pb-deps.XXXXXXXX") || return 1
   # shellcheck disable=SC2064 # Expand TMP_DIR now so exit trap cleans this worker's temp dir.
   trap "pb_dep_rc=\$?; set +e; policy_rc_d_restore; rm -rf -- $(printf '%q' "$TMP_DIR"); trap - EXIT; exit \"\$pb_dep_rc\"" EXIT
@@ -6236,32 +6239,47 @@ pb_install_deps_worker() {
     [[ "$pkg" != iperf3 ]] || iperf3_missing=true
   done
   if [[ "$iperf3_missing" == true ]]; then
-    policy_rc_d_block || true
+    policy_rc_d_block || return 1
     if command -v debconf-set-selections >/dev/null 2>&1; then
       printf 'iperf3 iperf3/start_daemon boolean false\n' |
         debconf-set-selections >/dev/null 2>&1 || true
     fi
   fi
-  NEEDRESTART_MODE=l APT_LISTCHANGES_FRONTEND=none DEBIAN_FRONTEND=noninteractive \
-    apt_get update || return 1
-  NEEDRESTART_MODE=l APT_LISTCHANGES_FRONTEND=none DEBIAN_FRONTEND=noninteractive \
-    apt_get install -y --no-install-recommends "${PB_MISSING_PKGS[@]}" || return 1
-  policy_rc_d_restore
+  if ! NEEDRESTART_MODE=l APT_LISTCHANGES_FRONTEND=none DEBIAN_FRONTEND=noninteractive \
+    apt_get update ||
+    ! NEEDRESTART_MODE=l APT_LISTCHANGES_FRONTEND=none DEBIAN_FRONTEND=noninteractive \
+    apt_get install -y --no-install-recommends "${PB_MISSING_PKGS[@]}"; then
+    pb_apt_rc=1
+  fi
+  if ! policy_rc_d_restore || policy_rc_d_is_stub; then
+    warn "临时 ${POLICY_RC_D} 未能完全恢复，请检查。"
+    return 1
+  fi
+  (( pb_apt_rc == 0 )) || return "$pb_apt_rc"
   if [[ "$iperf3_missing" == true ]]; then
-    if command -v systemctl >/dev/null 2>&1; then
+    if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
       systemctl stop iperf3.service >/dev/null 2>&1 || true
       systemctl disable iperf3.service >/dev/null 2>&1 || true
-      if systemctl is-active --quiet iperf3.service 2>/dev/null ||
-        [[ "$(systemctl is-enabled iperf3.service 2>/dev/null || true)" == 'enabled' ]]; then
-        warn '新安装的 iperf3.service 未能保持停止并禁用状态。'
-        return 1
-      fi
-    else
+      active_state=$(systemctl is-active iperf3.service 2>/dev/null) || active_rc=$?
+      enabled_state=$(systemctl is-enabled iperf3.service 2>/dev/null) || enabled_rc=$?
+      case "$active_state" in
+        inactive|dead|failed|unknown) ;;
+        *)
+          warn "新安装的 iperf3.service 活动状态异常（${active_state:-查询失败}, rc=$active_rc）。"
+          return 1 ;;
+      esac
+      case "$enabled_state" in
+        disabled|masked|masked-runtime|static|indirect|not-found) ;;
+        *)
+          warn "新安装的 iperf3.service 自启状态异常（${enabled_state:-查询失败}, rc=$enabled_rc）。"
+          return 1 ;;
+      esac
+    elif [[ -e /etc/init.d/iperf3 ]]; then
       if command -v service >/dev/null 2>&1; then
-        service iperf3 stop >/dev/null 2>&1 || true
+        service iperf3 stop >/dev/null 2>&1 || { warn '停止 iperf3 服务失败。'; return 1; }
       fi
       if command -v update-rc.d >/dev/null 2>&1; then
-        update-rc.d iperf3 disable >/dev/null 2>&1 || true
+        update-rc.d iperf3 disable >/dev/null 2>&1 || { warn '禁用 iperf3 服务失败。'; return 1; }
       fi
     fi
   fi
@@ -6300,40 +6318,86 @@ ensure_protocol_benchmark_dependencies() {
 }
 
 pb_cli_dep_mode() {
-  local has_server=false has_port=false has_peer=false has_unknown=false
+  local mode='client' peer='' port='' allow_peer='' server_wait='600' bandwidth='' limit='20'
+  local limit_set=false deep=false save_base=false cmp_base=false
   while (( $# > 0 )); do
     case "$1" in
-      -h|--help|--history)
+      -h|--help)
         printf 'skip\n'
         return 0 ;;
       --server)
-        has_server=true
+        [[ "$mode" == client && -z "$peer" ]] || { printf 'skip\n'; return 0; }
+        mode='server'
         shift ;;
+      --history)
+        [[ $# -ge 2 && "$mode" == client && -z "$peer" ]] || { printf 'skip\n'; return 0; }
+        mode='history'
+        peer=$2
+        shift 2 ;;
       --port)
-        has_port=true
-        shift
-        (( $# == 0 )) || shift ;;
-      --allow-peer|--server-wait|--bandwidth|--limit)
-        shift
-        (( $# == 0 )) || shift ;;
-      --deep|--save-baseline|--compare)
-        shift ;;
+        [[ $# -ge 2 ]] || { printf 'skip\n'; return 0; }
+        port=$2
+        shift 2 ;;
+      --allow-peer)
+        [[ $# -ge 2 && -n "$2" ]] || { printf 'skip\n'; return 0; }
+        allow_peer=$2
+        shift 2 ;;
+      --server-wait)
+        [[ $# -ge 2 ]] || { printf 'skip\n'; return 0; }
+        server_wait=$2
+        shift 2 ;;
+      --bandwidth)
+        [[ $# -ge 2 ]] || { printf 'skip\n'; return 0; }
+        bandwidth=$2
+        shift 2 ;;
+      --limit)
+        [[ $# -ge 2 ]] || { printf 'skip\n'; return 0; }
+        limit=$2
+        limit_set=true
+        shift 2 ;;
+      --deep) deep=true; shift ;;
+      --save-baseline) save_base=true; shift ;;
+      --compare) cmp_base=true; shift ;;
       --*)
-        has_unknown=true
-        shift ;;
+        printf 'skip\n'
+        return 0 ;;
       *)
-        has_peer=true
+        [[ -z "$peer" ]] || { printf 'skip\n'; return 0; }
+        peer=$1
         shift ;;
     esac
   done
-  if [[ "$has_unknown" == true ]]; then
-    printf 'skip\n'
-  elif [[ "$has_server" == true ]]; then
+
+  if [[ "$mode" == server ]]; then
+    [[ -z "$peer" && -z "$bandwidth" && "$deep" == false &&
+      "$save_base" == false && "$cmp_base" == false && "$limit_set" == false ]] ||
+      { printf 'skip\n'; return 0; }
+    pb_uint_in_range "$server_wait" 30 3600 || { printf 'skip\n'; return 0; }
+    if [[ -n "$port" ]] && ! pb_uint_in_range "$port" 49152 65535; then
+      printf 'skip\n'; return 0
+    fi
+    if [[ -n "$allow_peer" ]] &&
+      [[ ! "$allow_peer" =~ ^[0-9A-Fa-f:.]+$ || "$allow_peer" != *[.:]* ]]; then
+      printf 'skip\n'; return 0
+    fi
     printf 'server\n'
-  elif [[ "$has_peer" == true && "$has_port" == true ]]; then
-    printf 'client\n'
+  elif [[ "$mode" == history ]]; then
+    pb_validate_peer "$peer" || { printf 'skip\n'; return 0; }
+    [[ -z "$port" && -z "$allow_peer" && -z "$bandwidth" &&
+      "$deep" == false && "$save_base" == false && "$cmp_base" == false ]] ||
+      { printf 'skip\n'; return 0; }
+    pb_uint_in_range "$limit" 1 100 || { printf 'skip\n'; return 0; }
+    printf 'history\n'
   else
-    printf 'skip\n'
+    pb_validate_peer "$peer" || { printf 'skip\n'; return 0; }
+    [[ -z "$allow_peer" && -n "$port" && "$limit_set" == false ]] ||
+      { printf 'skip\n'; return 0; }
+    pb_uint_in_range "$port" 49152 65535 || { printf 'skip\n'; return 0; }
+    if [[ -n "$bandwidth" ]] &&
+      { ! pb_is_positive_number "$bandwidth" || ! pb_number_not_greater_than_100000 "$bandwidth"; }; then
+      printf 'skip\n'; return 0
+    fi
+    printf 'client\n'
   fi
 }
 
@@ -7090,9 +7154,21 @@ cleanup_firewall() {
     fi
   fi
   while (( iterations < max_iterations )); do
-    status_output=$(LC_ALL=C run_ufw status numbered 2>/dev/null || true)
+    if ! status_output=$(LC_ALL=C run_ufw status numbered 2>/dev/null); then
+      warn 'Could not query ufw status numbered during cleanup; temporary rules may remain.'
+      cleanup_failed=true
+      break
+    fi
     number=$(printf '%s\n' "$status_output" | awk \
-      -v marker="$FIREWALL_COMMENT" 'index($0, "# " marker) {
+      -v marker="$FIREWALL_COMMENT" '
+      function has_exact_comment(line, m,    trimmed, suffix) {
+        trimmed = line;
+        sub(/[[:space:]]+$/, "", trimmed);
+        suffix = "# " m;
+        return (length(trimmed) >= length(suffix) &&
+          substr(trimmed, length(trimmed) - length(suffix) + 1) == suffix);
+      }
+      has_exact_comment($0, marker) {
         n=$0; sub(/^[^[]*\[[[:space:]]*/, "", n);
         sub(/\].*$/, "", n); gsub(/[^0-9]/, "", n);
         if (n != "" && n+0 > max) max=n+0
@@ -7105,11 +7181,29 @@ cleanup_firewall() {
       break
     fi
   done
-  status_output=$(LC_ALL=C run_ufw status numbered 2>/dev/null || true)
+  if ! status_output=$(LC_ALL=C run_ufw status numbered 2>/dev/null); then
+    if [[ "$locked_here" == true ]]; then
+      release_ufw_lock
+    fi
+    warn 'Could not verify UFW cleanup (ufw status numbered failed); inspect ufw status numbered.'
+    return 1
+  fi
   if [[ "$locked_here" == true ]]; then
     release_ufw_lock
   fi
-  if printf '%s\n' "$status_output" | grep -Fq "# $FIREWALL_COMMENT"; then
+  if printf '%s\n' "$status_output" | awk -v marker="$FIREWALL_COMMENT" '
+    {
+      trimmed = $0;
+      sub(/[[:space:]]+$/, "", trimmed);
+      suffix = "# " marker;
+      if (length(trimmed) >= length(suffix) &&
+        substr(trimmed, length(trimmed) - length(suffix) + 1) == suffix) {
+        found = 1;
+        exit 0;
+      }
+    }
+    END { exit !found }
+  '; then
     warn 'Temporary UFW rule cleanup could not be verified; inspect ufw status numbered.'
     return 1
   fi
@@ -7161,10 +7255,10 @@ firewall_has_broad_port_allow() {
       line = $0;
       sub(/^[^[]*\[[[:space:]]*[0-9]+[[:space:]]*\][[:space:]]*/, "", line);
       sub(/[[:space:]]*#.*$/, "", line);
-      if (line !~ /[[:space:]]ALLOW[[:space:]]+IN([[:space:]]|$)/ &&
-          line !~ /[[:space:]]ALLOW([[:space:]]|$)/) next;
-      if (line ~ /[[:space:]]ALLOW[[:space:]]+(OUT|FWD)([[:space:]]|$)/) next;
-      pos = match(line, /[[:space:]]ALLOW([[:space:]]+IN)?[[:space:]]+/);
+      if (line !~ /[[:space:]](ALLOW|LIMIT)[[:space:]]+IN([[:space:]]|$)/ &&
+          line !~ /[[:space:]](ALLOW|LIMIT)([[:space:]]|$)/) next;
+      if (line ~ /[[:space:]](ALLOW|LIMIT)[[:space:]]+(OUT|FWD)([[:space:]]|$)/) next;
+      pos = match(line, /[[:space:]](ALLOW|LIMIT)([[:space:]]+IN)?[[:space:]]+/);
       if (pos == 0) next;
       to_part = trim(substr(line, 1, pos - 1));
       from_part = trim(substr(line, pos + RLENGTH));
@@ -7185,9 +7279,13 @@ firewall_rules_verified() {
 
   printf '%s\n' "$status_output" | awk -v marker="$FIREWALL_COMMENT" \
     -v port="$PORT" -v peer="$ALLOW_PEER" '
-    BEGIN { marker="# " marker; tcp=port "/tcp"; udp=port "/udp"; peer_lc=tolower(peer) }
-    index($0, marker) {
-      line_lc=tolower($0);
+    BEGIN { suffix="# " marker; tcp=port "/tcp"; udp=port "/udp"; peer_lc=tolower(peer) }
+    {
+      trimmed=$0;
+      sub(/[[:space:]]+$/, "", trimmed);
+      if (length(trimmed) < length(suffix) ||
+        substr(trimmed, length(trimmed) - length(suffix) + 1) != suffix) next;
+      line_lc=tolower(trimmed);
       if (peer_lc != "" && index(line_lc, peer_lc) == 0) next;
       if (index(line_lc, tcp)) tcp_found=1;
       if (index(line_lc, udp)) udp_found=1;
@@ -7232,9 +7330,56 @@ signal_exit() {
 trap cleanup EXIT
 trap signal_exit INT TERM HUP
 
+validate_allow_peer_ufw_policy() {
+  local status_verbose=''
+  local status_output=''
+
+  [[ -n "$ALLOW_PEER" ]] || return 0
+  if ! status_verbose=$(LC_ALL=C "${UFW_COMMAND[@]}" status verbose 2>/dev/null); then
+    release_ufw_lock
+    die '--allow-peer refused: unable to query ufw status verbose.'
+  fi
+  if printf '%s\n' "$status_verbose" | grep -Eqi '^Default:.*allow \(incoming\)'; then
+    release_ufw_lock
+    die '--allow-peer refused: UFW default incoming policy is allow, so peer-only restriction cannot be guaranteed.'
+  fi
+  if ! status_output=$(LC_ALL=C "${UFW_COMMAND[@]}" status numbered 2>/dev/null); then
+    release_ufw_lock
+    die '--allow-peer refused: unable to query ufw status numbered.'
+  fi
+  if firewall_has_broad_port_allow "$status_output" "$PORT" "$ALLOW_PEER"; then
+    release_ufw_lock
+    die "--allow-peer refused: existing UFW rule already allows broader access to port $PORT."
+  fi
+}
+
+preflight_allow_peer_firewall() {
+  local ufw_status=''
+
+  [[ -n "$ALLOW_PEER" ]] || return 0
+  UFW_COMMAND=()
+  if ! command_exists ufw; then
+    die '--allow-peer requested but peer-only firewall enforcement is unavailable (UFW is not installed).'
+  fi
+  if is_root; then
+    UFW_COMMAND=(ufw)
+  elif command_exists sudo && sudo -n ufw status >/dev/null 2>&1; then
+    UFW_COMMAND=(sudo -n ufw)
+  else
+    die '--allow-peer requested but peer-only firewall enforcement is unavailable (cannot inspect UFW).'
+  fi
+  acquire_ufw_lock || die 'Unable to acquire UFW lock within 60s.'
+  ufw_status=$(LC_ALL=C "${UFW_COMMAND[@]}" status 2>/dev/null | sed -n '1p')
+  if [[ "$ufw_status" != 'Status: active' ]]; then
+    release_ufw_lock
+    die '--allow-peer requested but peer-only firewall enforcement is unavailable (UFW is not active).'
+  fi
+  validate_allow_peer_ufw_policy
+  release_ufw_lock
+}
+
 setup_firewall() {
   local ufw_status
-  local status_verbose
   local status_output
   local protocol
 
@@ -7266,18 +7411,11 @@ setup_firewall() {
     warn 'Firewall unchanged: UFW is not active.'
     return 0
   fi
-  if [[ -n "$ALLOW_PEER" ]]; then
-    status_verbose=$(LC_ALL=C "${UFW_COMMAND[@]}" status verbose 2>/dev/null || true)
-    if printf '%s\n' "$status_verbose" | grep -Eqi '^Default:.*allow \(incoming\)'; then
-      release_ufw_lock
-      die '--allow-peer refused: UFW default incoming policy is allow, so peer-only restriction cannot be guaranteed.'
-    fi
-    status_output=$(LC_ALL=C "${UFW_COMMAND[@]}" status numbered 2>/dev/null || true)
-    if firewall_has_broad_port_allow "$status_output" "$PORT" "$ALLOW_PEER"; then
-      release_ufw_lock
-      die "--allow-peer refused: existing UFW rule already allows broader access to port $PORT."
-    fi
+  if [[ -f /usr/local/sbin/vps-init-cloudflare-8443 ]] &&
+    ! grep -Fq '404-ufw.lock' /usr/local/sbin/vps-init-cloudflare-8443 2>/dev/null; then
+    warn 'Detected legacy /usr/local/sbin/vps-init-cloudflare-8443 without 404-ufw.lock; update it via 404-tool to avoid concurrent UFW races.'
   fi
+  validate_allow_peer_ufw_policy
   FIREWALL_COMMENT="protocol-benchmark-${MAIN_BASHPID}-${PORT}-${RANDOM}"
   FIREWALL_CLEANUP_PENDING=true
   FIREWALL_RULE_ADDED=false
@@ -7297,8 +7435,8 @@ setup_firewall() {
     fi
     FIREWALL_RULE_ADDED=true
   done
-  status_output=$(LC_ALL=C "${UFW_COMMAND[@]}" status numbered 2>/dev/null || true)
-  if ! firewall_rules_verified "$status_output"; then
+  if ! status_output=$(LC_ALL=C "${UFW_COMMAND[@]}" status numbered 2>/dev/null) ||
+    ! firewall_rules_verified "$status_output"; then
     cleanup_firewall || true
     release_ufw_lock
     die 'Temporary UFW rules could not be verified; rules were rolled back.'
@@ -7326,6 +7464,27 @@ print_server_banner() {
   printf '\nStop: Ctrl+C (cleanup is automatic)\n\n'
 }
 
+port_is_listening_by_iperf3() {
+  local target_port=$1
+  local output=''
+
+  command_exists ss || return 1
+  output=$(ss -H -lntup 2>/dev/null || ss -H -lntu 2>/dev/null || true)
+  printf '%s\n' "$output" | awk -v port="$target_port" '
+    {
+      local_addr=$5;
+      if (local_addr ~ ("(:|^)" port "$")) {
+        if ($0 ~ /users:\(\(/) {
+          if ($0 ~ /"iperf3"/) { found=1; exit 0 }
+        } else {
+          found=1; exit 0
+        }
+      }
+    }
+    END { exit !found }
+  '
+}
+
 wait_for_server_listener_ready() {
   local pid=$1
   local target_port=$2
@@ -7335,7 +7494,8 @@ wait_for_server_listener_ready() {
     if ! kill -0 "$pid" 2>/dev/null; then
       return 2
     fi
-    if port_is_listening "$target_port"; then
+    if port_is_listening_by_iperf3 "$target_port"; then
+      kill -0 "$pid" 2>/dev/null || return 2
       return 0
     fi
     sleep 0.1
@@ -7343,7 +7503,7 @@ wait_for_server_listener_ready() {
   if ! kill -0 "$pid" 2>/dev/null; then
     return 2
   fi
-  if command_exists ss && ! port_is_listening "$target_port"; then
+  if command_exists ss && ! port_is_listening_by_iperf3 "$target_port"; then
     return 1
   fi
   return 0
@@ -7362,6 +7522,7 @@ run_server() {
   if port_is_listening "$PORT"; then
     die "Port $PORT is already in use on TCP or UDP; firewall was not modified."
   fi
+  preflight_allow_peer_firewall
   TEMP_DIR=$(mktemp -d /tmp/protocol-benchmark-server.XXXXXXXX)
   server_log="$TEMP_DIR/iperf3-server.json"
 
@@ -7406,12 +7567,6 @@ run_server() {
     if [[ "$firewall_ready" == false ]] &&
       grep -Eqi 'address already in use|unable to start listener|cannot assign requested address' "$server_log"; then
       die "iperf3 server failed to bind port $PORT; firewall was not modified."
-    fi
-    if [[ "$firewall_ready" == false ]] && (( status == 0 )) &&
-      ! grep -Eq '"error"[[:space:]]*:' "$server_log"; then
-      setup_firewall
-      firewall_ready=true
-      print_server_banner
     fi
     if (( status == 124 || status == 137 )); then
       printf 'Server stopped: active session timeout (hard limit %ss: %ss idle window + %ss active allowance); listener and firewall cleanup are automatic.\n' \
@@ -7799,7 +7954,8 @@ run_controlled_test() {
   local sample_kind=${6:-primary}
   local rate_mbps
   local per_stream_bps
-  local total_offered_mbps
+  local total_offered_bps
+  local achieved_bps
   local reserve
   local json_file
   local ping_file
@@ -7825,8 +7981,8 @@ run_controlled_test() {
   local -a command=(iperf3 -c "$PEER" -p "$PORT" --connect-timeout 5000 -J -t "$DURATION")
 
   per_stream_bps=$(rate_bps_for_percent "$percent")
-  total_offered_mbps=$(awk -v bps="$per_stream_bps" -v streams="$streams" \
-    'BEGIN { printf "%.6f", bps * streams / 1000000 }')
+  total_offered_bps=$(awk -v bps="$per_stream_bps" -v streams="$streams" \
+    'BEGIN { printf "%.0f", bps * streams }')
   rate_mbps=$(awk -v bps="$per_stream_bps" -v streams="$streams" \
     'BEGIN { printf "%.3f", bps * streams / 1000000 }')
   reserve=$(planned_bytes_from_bps "$per_stream_bps" "$streams" "$DURATION")
@@ -7880,18 +8036,18 @@ run_controlled_test() {
   fi
 
   if [[ "$protocol" == 'TCP' ]]; then
-    achieved=$(jq -r '.end.sum_received.bits_per_second // .end.sum_sent.bits_per_second // 0' "$json_file")
+    achieved_bps=$(jq -r '.end.sum_received.bits_per_second // .end.sum_sent.bits_per_second // 0' "$json_file")
     retrans=$(jq -r '(.end.sum_sent.retransmits // 0) | if type == "number" and . >= 0 then floor else 0 end' "$json_file")
     bytes=$(jq -r '.end.sum_received.bytes // .end.sum_sent.bytes // 0' "$json_file")
   else
-    achieved=$(jq -r '.end.sum_received.bits_per_second // .end.sum.bits_per_second // 0' "$json_file")
+    achieved_bps=$(jq -r '.end.sum_received.bits_per_second // .end.sum.bits_per_second // 0' "$json_file")
     loss=$(jq -r '.end.sum_received.lost_percent // .end.sum.lost_percent // 100' "$json_file")
     jitter=$(jq -r '.end.sum_received.jitter_ms // .end.sum.jitter_ms // 0' "$json_file")
     bytes=$(jq -r '.end.sum_received.bytes // .end.sum.bytes // 0' "$json_file")
   fi
-  achieved=$(awk -v value="$achieved" 'BEGIN { printf "%.3f", value / 1000000 }')
-  ratio=$(awk -v achieved="$achieved" -v offered="$total_offered_mbps" '
-    BEGIN { if (offered <= 0) print 0; else printf "%.4f", achieved / offered }')
+  achieved=$(awk -v value="$achieved_bps" 'BEGIN { printf "%.3f", value / 1000000 }')
+  ratio=$(awk -v achieved_bps="$achieved_bps" -v offered_bps="$total_offered_bps" '
+    BEGIN { if (offered_bps <= 0) print 0; else printf "%.4f", achieved_bps / offered_bps }')
   remote_cpu=$(jq -r '.end.cpu_utilization_percent.remote_total // 0' "$json_file")
   current_load_average=$(awk '{print $1}' /proc/loadavg)
   MAX_LOAD_AVERAGE=$(float_max "$MAX_LOAD_AVERAGE" "$current_load_average")
@@ -9011,6 +9167,7 @@ path_has_symlink_component() {
   local -a parts=()
   local IFS='/'
 
+  [[ "$path" != *$'\n'* ]] || return 0
   path=$(normalize_dir_path "$path")
   [[ -n "$path" ]] || return 1
   if [[ "$path" == /* ]]; then
@@ -9355,6 +9512,11 @@ show_history() {
       continue
     fi
     date_display=${fields[0]}
+    local raw_ts="${date_display/ /T}Z"
+    if [[ "$(LC_ALL=C date -u -d "$raw_ts" +%FT%TZ 2>/dev/null || true)" != "$raw_ts" ]]; then
+      warn "Skipping invalid history entry: ${file##*/}"
+      continue
+    fi
     tcp_score=${fields[1]}
     udp_score=${fields[2]}
     link_health=${fields[3]}
@@ -9538,9 +9700,10 @@ run_embedded_protocol_benchmark() {
   PB_FORWARDED_SIGNAL=''
   PB_CHILD_PID=''
   if [[ "$interactive" == true ]]; then
-    trap 'if [[ -n "$PB_CHILD_PID" ]]; then kill -INT "$PB_CHILD_PID" 2>/dev/null || true; fi' INT
+    # Background non-interactive bash ignores SIGINT by POSIX; send TERM so the child cleans up.
+    trap 'if [[ -n "$PB_CHILD_PID" ]]; then kill -TERM "$PB_CHILD_PID" 2>/dev/null || true; fi' INT
   else
-    trap 'PB_FORWARDED_SIGNAL=INT; if [[ -n "$PB_CHILD_PID" ]]; then kill -INT "$PB_CHILD_PID" 2>/dev/null || true; fi' INT
+    trap 'PB_FORWARDED_SIGNAL=INT; if [[ -n "$PB_CHILD_PID" ]]; then kill -TERM "$PB_CHILD_PID" 2>/dev/null || true; fi' INT
   fi
   trap 'PB_FORWARDED_SIGNAL=TERM; if [[ -n "$PB_CHILD_PID" ]]; then kill -TERM "$PB_CHILD_PID" 2>/dev/null || true; fi' TERM
   trap 'PB_FORWARDED_SIGNAL=HUP; if [[ -n "$PB_CHILD_PID" ]]; then kill -HUP "$PB_CHILD_PID" 2>/dev/null || true; fi' HUP
@@ -13260,7 +13423,7 @@ main() {
       local pb_rc=0 cli_pb_mode='' dep_rc=0
       if (( EUID == 0 )); then
         cli_pb_mode=$(pb_cli_dep_mode "${PROTOCOL_BENCHMARK_ARGS[@]}")
-        if [[ "$cli_pb_mode" == server || "$cli_pb_mode" == client ]]; then
+        if [[ "$cli_pb_mode" == server || "$cli_pb_mode" == client || "$cli_pb_mode" == history ]]; then
           ensure_protocol_benchmark_dependencies "$cli_pb_mode" || dep_rc=$?
           if (( dep_rc != 0 )); then
             trap - ERR

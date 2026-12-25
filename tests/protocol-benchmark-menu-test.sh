@@ -380,6 +380,44 @@ set -e
 (( sig_rc != 0 )) || fail 'P1-4 wrapper exited 0 on SIGTERM'
 [[ -f "$sig_marker" ]] || fail 'P1-4 wrapper did not forward SIGTERM and wait for child cleanup'
 
+# Fix2 #1: Interactive Ctrl+C (SIGINT) sends TERM to backgrounded child so child cleans up and wrapper returns to menu.
+int_marker="$work/child-int-cleaned"
+int_ready="$work/child-int-ready"
+int_returned="$work/wrapper-returned"
+cat >"$work/int-wrapper.sh" <<WRAPPER
+#!/usr/bin/env bash
+set -Eeuo pipefail
+source "$work/installer"
+trap - EXIT ERR HUP INT TERM
+protocol_benchmark_source() {
+  cat <<'CHILD'
+#!/usr/bin/env bash
+cleanup_child() {
+  sleep 0.1
+  echo cleaned-via-term >"$int_marker"
+  exit 130
+}
+trap cleanup_child TERM
+echo ready >"$int_ready"
+while true; do sleep 0.1; done
+CHILD
+}
+rc=0
+run_embedded_protocol_benchmark_interactive || rc=\$?
+printf '%s\n' "\$rc" >"$int_returned"
+WRAPPER
+python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execvp("bash", ["bash", sys.argv[1]])' "$work/int-wrapper.sh" &
+int_wrapper_pid=$!
+for _ in {1..40}; do
+  [[ -f "$int_ready" ]] && break
+  sleep 0.1
+done
+[[ -f "$int_ready" ]] || fail 'Fix2 #1 interactive child did not become ready'
+kill -INT "$int_wrapper_pid"
+wait "$int_wrapper_pid"
+[[ -f "$int_marker" ]] || fail 'Fix2 #1 interactive SIGINT did not send TERM to child for cleanup'
+[[ "$(cat "$int_returned")" == '130' ]] || fail "Fix2 #1 interactive wrapper did not return 130 cleanly: $(cat "$int_returned")"
+
 stdin_out=$(printf 'piped-answer\n' | (
   # shellcheck disable=SC1091
   source "$work/installer"
@@ -395,38 +433,63 @@ CHILD
 ))
 [[ "$stdin_out" == 'GOT:piped-answer' ]] || fail "P1-4 stdin was not preserved: $stdin_out"
 
-# 8. P1-5: APT failure in ensure_protocol_benchmark_dependencies propagates non-zero even under ||
-#    and never falls through; newly installed active iperf3.service fails verification;
-#    CLI mode helper skips --help/--history and selects server/client accurately.
+# 8. P1-5 & Fix2 #2/#5: APT failure in pb_install_deps_worker restores policy-rc.d (no local shadowing)
+#    and propagates non-zero; debconf-set-selections is mocked; newly installed active/enabled-runtime
+#    iperf3.service fails verification; pb_cli_dep_mode validates basic args before triggering apt.
 (
   # shellcheck disable=SC1091
   source "$work/installer"
   trap - EXIT ERR HUP INT TERM
   acquire_lock() { :; }
   wait_for_package_manager() { :; }
-  policy_rc_d_block() { :; }
-  policy_rc_d_restore() { :; }
+  debconf-set-selections() { :; }
+  stub_file="$work/policy-rc.d-stub"
+  policy_rc_d_block() { POLICY_RC_D_ACTIVE=true; printf '%s\n' "$POLICY_RC_D_MARK" >"$stub_file"; }
+  policy_rc_d_is_stub() { [[ -f "$stub_file" ]]; }
+  policy_rc_d_restore() {
+    [[ "$POLICY_RC_D_ACTIVE" == true ]] || return 0
+    rm -f -- "$stub_file"
+    POLICY_RC_D_ACTIVE=false
+  }
   PB_MISSING_PKGS=(iperf3)
   apt_get() { return 1; }
   dep_rc=0
   ( set -Eeuo pipefail; pb_install_deps_worker ) || dep_rc=$?
   (( dep_rc != 0 )) || fail 'P1-5 APT failure did not propagate non-zero from worker'
+  [[ ! -e "$stub_file" ]] || fail 'Fix2 #2 policy-rc.d stub remained behind after APT failure'
 
-  apt_get() { return 0; }
-  systemctl() {
-    case "$1" in
-      is-active) return 0 ;;
-      *) return 0 ;;
-    esac
-  }
-  dep_rc=0
-  ( set -Eeuo pipefail; pb_install_deps_worker ) || dep_rc=$?
-  (( dep_rc != 0 )) || fail 'P1-5 active iperf3.service after install was not rejected'
+  if [[ -d /run/systemd/system ]]; then
+    apt_get() { return 0; }
+    systemctl() {
+      case "$1" in
+        is-active) printf 'active\n'; return 0 ;;
+        is-enabled) printf 'disabled\n'; return 1 ;;
+        *) return 0 ;;
+      esac
+    }
+    dep_rc=0
+    ( set -Eeuo pipefail; pb_install_deps_worker ) || dep_rc=$?
+    (( dep_rc != 0 )) || fail 'P1-5 active iperf3.service after install was not rejected'
+
+    systemctl() {
+      case "$1" in
+        is-active) printf 'inactive\n'; return 3 ;;
+        is-enabled) printf 'enabled-runtime\n'; return 0 ;;
+        *) return 0 ;;
+      esac
+    }
+    dep_rc=0
+    ( set -Eeuo pipefail; pb_install_deps_worker ) || dep_rc=$?
+    (( dep_rc != 0 )) || fail 'Fix2 #5 enabled-runtime iperf3.service was not rejected'
+  fi
 
   [[ "$(pb_cli_dep_mode --help)" == skip ]] || fail 'pb_cli_dep_mode --help'
-  [[ "$(pb_cli_dep_mode --history 192.0.2.1)" == skip ]] || fail 'pb_cli_dep_mode --history'
+  [[ "$(pb_cli_dep_mode --history 192.0.2.1)" == history ]] || fail 'pb_cli_dep_mode --history'
+  [[ "$(pb_cli_dep_mode --history ..)" == skip ]] || fail 'pb_cli_dep_mode invalid --history peer'
   [[ "$(pb_cli_dep_mode --unknown-flag)" == skip ]] || fail 'pb_cli_dep_mode --unknown-flag'
+  [[ "$(pb_cli_dep_mode --server --port 80)" == skip ]] || fail 'pb_cli_dep_mode invalid server port'
   [[ "$(pb_cli_dep_mode --server --port 54321)" == server ]] || fail 'pb_cli_dep_mode --server'
+  [[ "$(pb_cli_dep_mode 192.0.2.1 --port 54321 --bandwidth 0)" == skip ]] || fail 'pb_cli_dep_mode invalid bandwidth'
   [[ "$(pb_cli_dep_mode 192.0.2.1 --port 54321)" == client ]] || fail 'pb_cli_dep_mode client'
 ) || fail 'P1-5 dependency failure propagation and CLI mode detection failed'
 
@@ -455,6 +518,7 @@ CHILD
   scan_rc=0
   pb_scan_history_peers || scan_rc=$?
   [[ "$scan_rc" == 2 ]] || fail "P1-9 parent-component symlink state dir not rejected (rc=$scan_rc)"
+  pb_path_has_symlink_component $'/tmp/valid\n/injected' || fail 'Fix2 #6 newline path was not rejected'
 ) || fail 'P1-7/P1-9 outer validator and symlink tests failed'
 
 echo 'PASS: menu [0-11], [10] loop, [11] interactive flows, strict validation, CLI passthrough, lock isolation'

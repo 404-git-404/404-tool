@@ -418,7 +418,7 @@ test_iperf_json_execution() {
   assert_contains '-u -R' "$(sed -n '2p' "$iperf_log")" \
     'UDP reverse direction arguments'
 
-  # P1-6 tiny bandwidth must never round to -b 0, and multi-stream reserves per_stream_bps * streams
+  # P1-6 tiny bandwidth must never round to -b 0, raw bps computes exact ratio, and multi-stream reserves per_stream_bps * streams
   reset_fixture
   : >"$iperf_log"
   TEMP_DIR="$TEST_TEMP_DIR"
@@ -429,9 +429,15 @@ test_iperf_json_execution() {
   DURATION=1
   COOLDOWN=0
   BUDGET_BYTES=200000000
+  iperf3() {
+    printf '%s\n' "$*" >>"$iperf_log"
+    printf '%s\n' '{"end":{"sum_received":{"bits_per_second":48,"bytes":6},"sum_sent":{"retransmits":0},"cpu_utilization_percent":{"remote_total":5}}}'
+  }
   run_controlled_test TCP A_TO_B 5 1 >/dev/null
   assert_contains '-b 50 -P 1' "$(sed -n '1p' "$iperf_log")" \
     'tiny 0.001 Mbps bandwidth at 5 percent passes positive integer -b 50'
+  assert_equal '0.9600' "$(awk -F '\t' 'NR==1 {print $7}' "$RESULT_FILE")" \
+    'tiny bandwidth ratio uses raw bps instead of rounded 0.000 Mbps'
   NOMINAL_MBPS=0.000001
   run_controlled_test TCP A_TO_B 5 1 >/dev/null
   assert_contains '-b 1 -P 1' "$(sed -n '2p' "$iperf_log")" \
@@ -1874,6 +1880,8 @@ EOF
     source "$1"
     MODE=server; PORT=""; SERVER_WAIT=30
     random_port() { printf "54036\\n"; }
+    port_is_listening() { return 1; }
+    wait_for_server_listener_ready() { return 0; }
     setup_firewall() { FIREWALL_STATUS="temporary TCP/UDP allow added"; }
     timeout() { return 0; }
     run_server
@@ -2909,6 +2917,99 @@ test_pr2_fix_regressions() {
     'malformed timestamp "Z" is rejected'
   assert_contains '2026-08-10 00:00:01   88   89   89 HEALTHY    TCP        none' "$output" \
     'valid ISO-8601 UTC history row renders with exact column alignment'
+
+  # Fix2 #3: cleanup_firewall fails non-zero on ufw status numbered failure & uses exact comment end match
+  local exact_log="$TEST_TEMP_DIR/exact-comment.log"
+  : >"$exact_log"
+  (
+    rules_file="$TEST_TEMP_DIR/exact-comment.rules"
+    printf '[ 1] 55099/tcp ALLOW IN Anywhere # protocol-benchmark-1-55099-1\n' >"$rules_file"
+    printf '[ 2] 55099/tcp ALLOW IN Anywhere # protocol-benchmark-1-55099-10\n' >>"$rules_file"
+    ufw() {
+      if [[ "$*" == 'status numbered' ]]; then
+        cat "$rules_file"
+      elif [[ "$1" == --force && "$2" == delete ]]; then
+        printf '%s\n' "$*" >>"$exact_log"
+        awk -v drop="$3" 'NR != drop' "$rules_file" >"$rules_file.tmp"
+        mv -- "$rules_file.tmp" "$rules_file"
+      fi
+    }
+    FIREWALL_CLEANUP_PENDING=true
+    FIREWALL_COMMENT='protocol-benchmark-1-55099-1'
+    cleanup_firewall
+    grep -Fq '# protocol-benchmark-1-55099-10' "$rules_file" || exit 91
+  )
+  assert_equal '0' "$?" 'exact comment match deletes -1 without touching -10'
+  assert_equal '--force delete 1' "$(cat "$exact_log")" 'only exact comment rule #1 was deleted'
+
+  set +e
+  (
+    ufw() { return 1; }
+    FIREWALL_CLEANUP_PENDING=true
+    FIREWALL_COMMENT='protocol-benchmark-query-fail'
+    cleanup_firewall 2>/dev/null
+    status=$?
+    [[ "$status" != 0 && "$FIREWALL_CLEANUP_PENDING" == true ]]
+  )
+  status=$?
+  set -e
+  assert_equal '0' "$status" 'ufw status numbered failure returns non-zero and preserves pending state'
+
+  # Fix2 #4: --allow-peer rejects LIMIT IN and rejects before iperf3 starts; exited iperf3 never opens UFW
+  assert_true 'firewall_has_broad_port_allow catches LIMIT IN' \
+    firewall_has_broad_port_allow '[ 1] 55200/tcp LIMIT IN Anywhere' 55200 192.0.2.8
+  rm -f "$fw_called"
+  local iperf_started="$TEST_TEMP_DIR/iperf-started"
+  rm -f "$iperf_started"
+  set +e
+  bash -c '
+    export PROTOCOL_BENCHMARK_SOURCE_ONLY=1
+    source "$1"
+    MODE=server; PORT=55202; SERVER_WAIT=30; ALLOW_PEER=192.0.2.8
+    is_root() { return 0; }
+    command_exists() { [[ "$1" == ufw || "$1" == flock ]] || command -v "$1" >/dev/null 2>&1; }
+    port_is_listening() { return 1; }
+    ufw() {
+      case "$*" in
+        status) printf "Status: active\n" ;;
+        "status verbose") printf "Status: active\nDefault: deny (incoming)\n" ;;
+        "status numbered") printf "[ 1] 55202/tcp LIMIT IN Anywhere\n" ;;
+      esac
+    }
+    timeout() { : >"$2"; return 0; }
+    run_server
+  ' _ "$BENCHMARK_SCRIPT" "$iperf_started" >/dev/null 2>&1
+  status=$?
+  set -e
+  assert_false '--allow-peer with LIMIT IN fails before starting iperf3' test "$status" -eq 0
+  assert_false '--allow-peer preflight prevents starting iperf3 when broad rule exists' test -e "$iperf_started"
+
+  rm -f "$fw_called"
+  bash -c '
+    export PROTOCOL_BENCHMARK_SOURCE_ONLY=1
+    source "$1"
+    MODE=server; PORT=55203; SERVER_WAIT=30
+    port_is_listening() { return 1; }
+    setup_firewall() { : >"$2"; }
+    timeout() { return 0; }
+    run_server
+  ' _ "$BENCHMARK_SCRIPT" "$fw_called" >/dev/null 2>&1
+  assert_false 'exited iperf3 before ready never triggers setup_firewall' test -e "$fw_called"
+
+  # Fix2 #6: newline in state path rejected; invalid calendar date 2026-02-30 rejected in show_history
+  assert_true 'path_has_symlink_component rejects newline path' \
+    path_has_symlink_component $'/tmp/valid\n/injected'
+  output=$(bash -c '
+    export PROTOCOL_BENCHMARK_SOURCE_ONLY=1
+    source "$1"
+    PROTOCOL_BENCHMARK_STATE_DIR=$2
+    PEER=bad-cal.example
+    dir=$(ensure_history_directory)
+    printf "{\"version\":1,\"timestamp\":\"2026-02-30T00:00:00Z\",\"tcp\":{\"score\":90},\"udp\":{\"score\":91},\"overall\":{\"link_health\":91,\"status\":\"HEALTHY\",\"preferred_transport\":\"EITHER\",\"tags\":\"\"}}" >"$dir/20260230T000000000000001Z.json"
+    show_history 2>&1
+  ' _ "$BENCHMARK_SCRIPT" "$z_state")
+  assert_contains 'Skipping invalid history entry: 20260230T000000000000001Z.json' "$output" \
+    'invalid calendar date 2026-02-30 is skipped in show_history'
 }
 
 test_severe_stage_confirmation
