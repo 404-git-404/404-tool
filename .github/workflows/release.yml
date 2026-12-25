@@ -1,7 +1,8 @@
 name: Release
 
-# A vMAJOR.MINOR.PATCH tag on a commit that is already on main publishes the two scripts and
-# SHA256SUMS. Everything is built from the repository itself; nothing external is downloaded.
+# A vMAJOR.MINOR.PATCH tag on a commit that is already on main publishes the scripts,
+# domain-check static Linux binaries, and SHA256SUMS. Everything is built from the repository
+# itself; nothing external is downloaded.
 on:
   push:
     tags:
@@ -65,11 +66,15 @@ jobs:
     name: Pinned SmartDNS validation
     uses: ./.github/workflows/smartdns-pinned.yml
 
+  domain-check-checks:
+    name: Domain check Go
+    uses: ./.github/workflows/domain-check-go.yml
+
   publish:
     name: Publish Release
-    needs: [verify-tag, shell-checks, smartdns-checks]
+    needs: [verify-tag, shell-checks, smartdns-checks, domain-check-checks]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -82,12 +87,27 @@ jobs:
       - name: Checked-out commit is the verified commit
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 
+      - name: Install pinned Go toolchain
+        run: bash .github/scripts/install-go.sh
+
       - name: Package scripts and checksums
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
-          mkdir dist
+          mkdir -p dist
           cp debian-init.sh alpine-init.sh dist/
+          build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -buildvcs=false -trimpath \
+              -ldflags="-s -w -X main.version=$TAG -X main.commit=$GITHUB_SHA -X main.buildDate=$build_date" \
+              -o "dist/domain-check-linux-$arch" ./cmd/domain-check
+          done
+          file dist/domain-check-linux-* | tee /tmp/domain-check-file
+          test "$(grep -c 'ELF 64-bit.*statically linked' /tmp/domain-check-file)" -eq 2
+          test "$(./dist/domain-check-linux-amd64 --version)" = \
+            "domain-check Go $TAG (commit $GITHUB_SHA, built $build_date)"
           cd dist
-          sha256sum debian-init.sh alpine-init.sh > SHA256SUMS
+          sha256sum debian-init.sh alpine-init.sh domain-check-linux-amd64 domain-check-linux-arm64 > SHA256SUMS
           sha256sum --check SHA256SUMS
           cd ..
           ls -l dist
@@ -108,7 +128,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$TAG" \
-            dist/debian-init.sh dist/alpine-init.sh dist/SHA256SUMS \
+            dist/debian-init.sh dist/alpine-init.sh dist/domain-check-linux-amd64 dist/domain-check-linux-arm64 dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "$TAG" \
