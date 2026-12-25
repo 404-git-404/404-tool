@@ -6275,11 +6275,20 @@ pb_install_deps_worker() {
           return 1 ;;
       esac
     elif [[ -e /etc/init.d/iperf3 ]]; then
-      if command -v service >/dev/null 2>&1; then
+      if command -v service >/dev/null 2>&1 && service iperf3 status >/dev/null 2>&1; then
         service iperf3 stop >/dev/null 2>&1 || { warn '停止 iperf3 服务失败。'; return 1; }
+        if service iperf3 status >/dev/null 2>&1; then
+          warn '新安装的 iperf3 服务未能停止。'
+          return 1
+        fi
       fi
-      if command -v update-rc.d >/dev/null 2>&1; then
+      if compgen -G '/etc/rc*.d/S*iperf3' >/dev/null 2>&1; then
+        command -v update-rc.d >/dev/null 2>&1 || { warn '缺少 update-rc.d，无法禁用 iperf3 自启。'; return 1; }
         update-rc.d iperf3 disable >/dev/null 2>&1 || { warn '禁用 iperf3 服务失败。'; return 1; }
+        if compgen -G '/etc/rc*.d/S*iperf3' >/dev/null 2>&1; then
+          warn '新安装的 iperf3 仍存在 SysV 自启链接。'
+          return 1
+        fi
       fi
     fi
   fi
