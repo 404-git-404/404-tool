@@ -13,7 +13,7 @@ permissions:
 jobs:
   shellcheck:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - name: Check out repository
         # actions/checkout v6
@@ -31,6 +31,9 @@ jobs:
             request-cloudflare-certificate.sh
             tests/gg-status-container-test.sh
             tests/gg-status-test.sh
+            tests/protocol-benchmark-test.sh
+            tests/protocol-benchmark-container-test.sh
+            tests/protocol-benchmark-menu-test.sh
             tests/fail2ban-test.sh
             tests/smartdns-test.sh
             tests/ssh-public-key-test.sh
@@ -72,6 +75,9 @@ jobs:
             tests/fail2ban-test.sh \
             tests/gg-status-container-test.sh \
             tests/gg-status-test.sh \
+            tests/protocol-benchmark-test.sh \
+            tests/protocol-benchmark-container-test.sh \
+            tests/protocol-benchmark-menu-test.sh \
             tests/smartdns-test.sh \
             tests/ssh-public-key-test.sh \
             tests/swap-test.sh \
@@ -108,7 +114,8 @@ jobs:
       - name: Extract and check embedded tools
         run: |
           awk '/<<.CFEOF./ { capture=1; next } capture && $0 == "CFEOF" { exit } capture { print }' debian-init.sh > /tmp/update-cloudflare-ufw
-          for script in /tmp/update-cloudflare-ufw; do
+          awk "/<<'PROTOCOL_BENCHMARK_EOF'/ { capture=1; next } capture && \$0 == \"PROTOCOL_BENCHMARK_EOF\" { exit } capture { print }" debian-init.sh > /tmp/protocol-benchmark.sh
+          for script in /tmp/update-cloudflare-ufw /tmp/protocol-benchmark.sh; do
             test -s "$script"
             bash -n "$script"
           done
@@ -136,6 +143,14 @@ jobs:
           fi
           if grep -Fq 'install -y ca-certificates dnsutils smartdns' \
             debian-init.sh; then
+            exit 1
+          fi
+          legacy_pb_repo="404-protocol""-benchmark"
+          if grep -RniF --exclude-dir=.git \
+            "raw.githubusercontent.com/404-git-404/${legacy_pb_repo}" .; then
+            exit 1
+          fi
+          if grep -Fq "$legacy_pb_repo" debian-init.sh; then
             exit 1
           fi
 
@@ -171,6 +186,8 @@ jobs:
           PATH="$RUNNER_TEMP/mawk-bin:$PATH" awk -W version
           PATH="$RUNNER_TEMP/mawk-bin:$PATH" bash tests/gg-status-test.sh
           GG_STATUS_SHELL=/bin/dash PATH="$RUNNER_TEMP/mawk-bin:$PATH" bash tests/gg-status-test.sh
+          PATH="$RUNNER_TEMP/mawk-bin:$PATH" bash tests/protocol-benchmark-test.sh
+          PATH="$RUNNER_TEMP/mawk-bin:$PATH" bash tests/protocol-benchmark-menu-test.sh
           PATH="$RUNNER_TEMP/mawk-bin:$PATH" bash tests/smartdns-test.sh
           PATH="$RUNNER_TEMP/mawk-bin:$PATH" bash tests/fail2ban-test.sh
           PATH="$RUNNER_TEMP/mawk-bin:$PATH" bash tests/ssh-public-key-test.sh
@@ -215,6 +232,10 @@ jobs:
       - name: Run Debian and Alpine containers
         run: |
           bash tests/gg-status-container-test.sh
+
+      - name: Run protocol benchmark Debian 12 and 13 containers
+        run: |
+          bash tests/protocol-benchmark-container-test.sh
 
       - name: Run the README commands on Debian 12, Debian 13 and Alpine
         run: bash tests/readme-commands-test.sh
@@ -263,6 +284,9 @@ jobs:
             tests/gg-status-container-test.sh \
             tests/fail2ban-test.sh \
             tests/gg-status-test.sh \
+            tests/protocol-benchmark-test.sh \
+            tests/protocol-benchmark-container-test.sh \
+            tests/protocol-benchmark-menu-test.sh \
             tests/smartdns-test.sh \
             tests/ssh-public-key-test.sh \
             tests/swap-test.sh \
@@ -289,5 +313,6 @@ jobs:
             .github/scripts/release-checks.sh \
             .github/scripts/readme-commands.sh \
             .github/scripts/release-notes.sh \
-            /tmp/update-cloudflare-ufw
+            /tmp/update-cloudflare-ufw \
+            /tmp/protocol-benchmark.sh
           shellcheck -s sh alpine-init.sh

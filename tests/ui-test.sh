@@ -257,15 +257,53 @@ acquire_lock() { echo 'unexpected lock'; exit 92; }
 run_google_region_check() { printf '\nGoogle check reached\n'; }
 main
 PROBE
-  printf '10\n' | env -u NO_COLOR TERM=xterm-256color script -qec \
+  printf '10\n3\n' | env -u NO_COLOR TERM=xterm-256color script -qec \
     "bash \"$work/menu-probe.sh\"" /dev/null >"$work/pty-color.out"
   tr -d '\r' <"$work/pty-color.out" | grep -Fxq 'Google check reached' || fail 'menu [10] did not dispatch'
-  grep -Fq '请选择 [0-10]: ' "$work/pty-color.out" || fail 'menu prompt does not include 10'
+  grep -Fq '请选择 [0-11]: ' "$work/pty-color.out" || fail 'menu prompt does not include 11'
   has_escape "$work/pty-color.out" || fail 'PTY menu did not emit ANSI color codes'
   tr -d '\r' <"$work/pty-color.out" | strip_ansi | grep -E '^[╭│├╰]' >"$work/pty-menu-box.txt"
   [[ -s "$work/pty-menu-box.txt" ]] || fail 'PTY menu box missing'
   check_uniform_width "$work/pty-menu-box.txt" 72
   grep -Eq '^│ 10\. Google 地区检测 +│$' "$work/pty-menu-box.txt" || fail 'menu [10] must fit on one row'
+  grep -Eq '^│ 11\. 双机协议测速（TCP / UDP 链路基准） +│$' "$work/pty-menu-box.txt" || fail 'menu [11] must fit on one row'
+
+  # [11] submenu box alignment at 72 columns and narrow 44 columns, and non-TTY emits no ANSI escapes.
+  for pb_width in 72 44; do
+    cat >"$work/pb-submenu-probe.sh" <<PROBE
+source "$repo/debian-init.sh"
+UI_WIDTH=$pb_width
+preflight() { echo 'unexpected preflight'; exit 91; }
+acquire_lock() { echo 'unexpected lock'; exit 92; }
+main
+PROBE
+    printf '11\n0\n0\n' | env -u NO_COLOR TERM=xterm-256color script -qec \
+      "bash \"$work/pb-submenu-probe.sh\"" /dev/null >"$work/pty-pb-$pb_width.out"
+    tr -d '\r' <"$work/pty-pb-$pb_width.out" | strip_ansi | grep -E '^[╭│├╰]' >"$work/pty-pb-$pb_width-box.txt"
+    [[ -s "$work/pty-pb-$pb_width-box.txt" ]] || fail "PTY [11] submenu box missing at width $pb_width"
+    check_uniform_width "$work/pty-pb-$pb_width-box.txt" "$pb_width"
+    grep -Fq '请选择 [0-3]: ' "$work/pty-pb-$pb_width.out" || fail "[11] submenu prompt missing at width $pb_width"
+  done
+  (
+    export NO_COLOR=1 TERM=xterm-256color
+    # shellcheck disable=SC1091
+    source "$repo/debian-init.sh"
+    trap - EXIT ERR HUP INT TERM
+    ui_init
+    for pb_width in 72 44; do
+      UI_WIDTH=$pb_width
+      {
+        ui_box_top '双机协议测速（TCP / UDP 链路基准）'
+        ui_menu_item 1 '启动临时服务端（目标机 VPS-B）'
+        ui_menu_item 2 '启动客户端测速（发起机 VPS-A）'
+        ui_menu_item 3 '查看历史测速记录'
+        ui_menu_item 0 '返回主菜单' "$C_DIM"
+        ui_box_bottom
+      } >"$work/pb-nontty-$pb_width.out"
+      if has_escape "$work/pb-nontty-$pb_width.out"; then fail "non-TTY [11] submenu emitted ANSI escapes at $pb_width"; fi
+      check_uniform_width "$work/pb-nontty-$pb_width.out" "$pb_width"
+    done
+  )
 
   # The UFW row is yellow unless the first ufw status line is exactly "Status: active".
   cat >"$work/report-probe.sh" <<PROBE
