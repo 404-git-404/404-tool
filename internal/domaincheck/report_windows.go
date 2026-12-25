@@ -7,16 +7,62 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
+	"unsafe"
 )
 
 const (
 	fileReadAttributes       = 0x00000080
 	fileFlagOpenReparsePoint = 0x00200000
+	fileIDInfoClass          = 18 // FileIdInfo
 )
 
+type fileIDInfo struct {
+	VolumeSerialNumber uint64
+	FileID             [16]byte
+}
+
+var procGetFileInformationByHandleEx = syscall.NewLazyDLL("kernel32.dll").NewProc("GetFileInformationByHandleEx")
+
+func getFileIDInfo(handle syscall.Handle) (fileIDInfo, error) {
+	var info fileIDInfo
+	r1, _, callErr := procGetFileInformationByHandleEx.Call(
+		uintptr(handle),
+		uintptr(fileIDInfoClass),
+		uintptr(unsafe.Pointer(&info)),
+		unsafe.Sizeof(info),
+	)
+	if r1 == 0 {
+		if callErr != nil && callErr != syscall.Errno(0) {
+			return fileIDInfo{}, callErr
+		}
+		return fileIDInfo{}, errors.New("GetFileInformationByHandleEx failed")
+	}
+	return info, nil
+}
+
+func toExtendedWindowsPath(path string) (string, error) {
+	if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) {
+		return path, nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	cleaned := filepath.Clean(abs)
+	if strings.HasPrefix(cleaned, `\\`) {
+		return `\\?\UNC\` + strings.TrimPrefix(cleaned, `\\`), nil
+	}
+	return `\\?\` + cleaned, nil
+}
+
 func openSafeLogDirHandle(directory string) (syscall.Handle, error) {
-	ptr, err := syscall.UTF16PtrFromString(directory)
+	extPath, err := toExtendedWindowsPath(directory)
+	if err != nil {
+		return syscall.InvalidHandle, err
+	}
+	ptr, err := syscall.UTF16PtrFromString(extPath)
 	if err != nil {
 		return syscall.InvalidHandle, err
 	}
@@ -53,6 +99,10 @@ func writeHTMLLogFile(directory, stamp string, rendered []byte) (string, error) 
 	if dirInfo.FileAttributes&syscall.FILE_ATTRIBUTE_DIRECTORY == 0 {
 		return "", errors.New("log directory path exists and is not a directory")
 	}
+	dirID, err := getFileIDInfo(hDir)
+	if err != nil {
+		return "", fmt.Errorf("unable to query log directory file ID: %w", err)
+	}
 
 	root, err := os.OpenRoot(directory)
 	if err != nil {
@@ -66,15 +116,22 @@ func writeHTMLLogFile(directory, stamp string, rendered []byte) (string, error) 
 	}
 	var rootInfo syscall.ByHandleFileInformation
 	infoErr := syscall.GetFileInformationByHandle(syscall.Handle(rootDir.Fd()), &rootInfo)
+	var rootID fileIDInfo
+	var idErr error
+	if infoErr == nil {
+		rootID, idErr = getFileIDInfo(syscall.Handle(rootDir.Fd()))
+	}
 	_ = rootDir.Close()
 	if infoErr != nil {
 		return "", infoErr
 	}
+	if idErr != nil {
+		return "", fmt.Errorf("unable to query root directory file ID: %w", idErr)
+	}
 	if rootInfo.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
 		rootInfo.FileAttributes&syscall.FILE_ATTRIBUTE_DIRECTORY == 0 ||
-		rootInfo.VolumeSerialNumber != dirInfo.VolumeSerialNumber ||
-		rootInfo.FileIndexHigh != dirInfo.FileIndexHigh ||
-		rootInfo.FileIndexLow != dirInfo.FileIndexLow {
+		rootID.VolumeSerialNumber != dirID.VolumeSerialNumber ||
+		rootID.FileID != dirID.FileID {
 		return "", errors.New("log directory changed while opening")
 	}
 
