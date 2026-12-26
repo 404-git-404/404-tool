@@ -34,6 +34,7 @@ jobs:
             tests/protocol-benchmark-test.sh
             tests/protocol-benchmark-container-test.sh
             tests/protocol-benchmark-menu-test.sh
+            tests/domain-check-menu-test.sh
             tests/fail2ban-test.sh
             tests/smartdns-test.sh
             tests/ssh-public-key-test.sh
@@ -78,6 +79,7 @@ jobs:
             tests/protocol-benchmark-test.sh \
             tests/protocol-benchmark-container-test.sh \
             tests/protocol-benchmark-menu-test.sh \
+            tests/domain-check-menu-test.sh \
             tests/smartdns-test.sh \
             tests/ssh-public-key-test.sh \
             tests/swap-test.sh \
@@ -188,6 +190,7 @@ jobs:
           GG_STATUS_SHELL=/bin/dash PATH="$RUNNER_TEMP/mawk-bin:$PATH" bash tests/gg-status-test.sh
           PATH="$RUNNER_TEMP/mawk-bin:$PATH" bash tests/protocol-benchmark-test.sh
           PATH="$RUNNER_TEMP/mawk-bin:$PATH" bash tests/protocol-benchmark-menu-test.sh
+          PATH="$RUNNER_TEMP/mawk-bin:$PATH" bash tests/domain-check-menu-test.sh
           PATH="$RUNNER_TEMP/mawk-bin:$PATH" bash tests/smartdns-test.sh
           PATH="$RUNNER_TEMP/mawk-bin:$PATH" bash tests/fail2ban-test.sh
           PATH="$RUNNER_TEMP/mawk-bin:$PATH" bash tests/ssh-public-key-test.sh
@@ -277,17 +280,23 @@ jobs:
 
       - name: Run ShellCheck
         run: |
+          # Check debian-init.sh separately from the other sourcing tests so ShellCheck does not
+          # inline dozens of copies of debian-init.sh into one Haskell heap and hit runner OOM.
           shellcheck \
             tests/process-helper.sh \
             debian-init.sh \
+            tests/smartdns-test.sh \
+            tests/gg-status-test.sh
+          shellcheck \
+            tests/process-helper.sh \
+            scripts/404-network-stack \
             request-cloudflare-certificate.sh \
             tests/gg-status-container-test.sh \
             tests/fail2ban-test.sh \
-            tests/gg-status-test.sh \
             tests/protocol-benchmark-test.sh \
             tests/protocol-benchmark-container-test.sh \
             tests/protocol-benchmark-menu-test.sh \
-            tests/smartdns-test.sh \
+            tests/domain-check-menu-test.sh \
             tests/ssh-public-key-test.sh \
             tests/swap-test.sh \
             tests/cleanup-test.sh \
