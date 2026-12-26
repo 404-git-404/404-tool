@@ -289,6 +289,7 @@ jobs:
             tests/gg-status-test.sh
           shellcheck \
             tests/process-helper.sh \
+            scripts/404-network-stack \
             request-cloudflare-certificate.sh \
             tests/gg-status-container-test.sh \
             tests/fail2ban-test.sh \

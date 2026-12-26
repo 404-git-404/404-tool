@@ -10443,9 +10443,9 @@ dc_installed_state() {
 }
 
 dc_install_or_update() {
-  local bin='' base='' arch='' asset='' proto='' bin_dir=''
+  local bin='' base='' arch='' asset='' bin_dir=''
   local dc_tmp='' sums_file='' staged='' sum_line='' match_count=0
-  local ver_out='' ver_rc=0 tmp_target=''
+  local ver_out='' ver_rc=0
 
   bin=$(dc_bin_path)
   if [[ -z "$bin" || "$bin" == *$'\n'* ]]; then
@@ -10481,37 +10481,49 @@ dc_install_or_update() {
   asset="domain-check-linux-${arch}"
   base=$(dc_release_base)
 
+  if [[ "$bin" == */* ]]; then
+    bin_dir=${bin%/*}
+    [[ -n "$bin_dir" ]] || bin_dir='/'
+  else
+    bin_dir='.'
+  fi
+  if [[ ! -d "$bin_dir" ]]; then
+    if ! install -d -m 0755 -- "$bin_dir"; then
+      warn "无法创建目标目录 ${bin_dir}，已中止安装并保留现状。"
+      return 1
+    fi
+  fi
+
+  local -a curl_args=()
   if [[ "$base" == https://* ]]; then
-    proto='=https'
+    curl_args=(--disable -fsSL --connect-timeout 15 --max-time 120 --proto '=https' --proto-redir '=https')
   elif [[ -n "${DOMAIN_CHECK_RELEASE_BASE:-}" && "$base" =~ ^http://(127\.0\.0\.1|\[::1\])(:[0-9]+)?(/.*)?$ ]]; then
-    proto='=http'
+    curl_args=(--disable -fsS --connect-timeout 15 --max-time 120 --proto '=http' --max-redirs 0 --noproxy '*')
   else
     warn "不支持的下载地址协议（仅允许 HTTPS 或本地回环测试地址）：${base}"
     return 1
   fi
 
-  dc_tmp=$(mktemp -d "${TMPDIR:-/tmp}/404-tool-dc.XXXXXXXX") || {
-    warn '无法创建临时目录以下载 domain-check。'
+  dc_tmp=$(mktemp -d "${bin_dir}/.404-tool-dc.XXXXXXXX") || {
+    warn "无法在 ${bin_dir} 创建临时目录以下载 domain-check。"
     return 1
   }
+  DC_TMP_DIR=$dc_tmp
   if ! chmod 0700 -- "$dc_tmp"; then
-    rm -rf -- "$dc_tmp"
+    dc_cleanup_tmp
     warn '无法设置临时目录权限，已中止安装。'
     return 1
   fi
-  DC_TMP_DIR=$dc_tmp
 
   sums_file="$dc_tmp/SHA256SUMS"
   staged="$dc_tmp/$asset"
   log "正在下载 domain-check v${SCRIPT_VERSION}（${arch}）与 SHA256SUMS..."
-  if ! curl -fsSL --connect-timeout 15 --max-time 120 --proto "$proto" --proto-redir "$proto" \
-      --output "$sums_file" "${base}/SHA256SUMS"; then
+  if ! curl "${curl_args[@]}" --output "$sums_file" "${base}/SHA256SUMS"; then
     warn "下载 SHA256SUMS 失败（${base}/SHA256SUMS），已保留现状。"
     dc_cleanup_tmp
     return 1
   fi
-  if ! curl -fsSL --connect-timeout 15 --max-time 120 --proto "$proto" --proto-redir "$proto" \
-      --output "$staged" "${base}/${asset}"; then
+  if ! curl "${curl_args[@]}" --output "$staged" "${base}/${asset}"; then
     warn "下载 ${asset} 失败（${base}/${asset}），已保留现状。"
     dc_cleanup_tmp
     return 1
@@ -10554,39 +10566,12 @@ dc_install_or_update() {
     return 1
   fi
 
-  if [[ "$bin" == */* ]]; then
-    bin_dir=${bin%/*}
-    [[ -n "$bin_dir" ]] || bin_dir='/'
-  else
-    bin_dir='.'
-  fi
-  if [[ ! -d "$bin_dir" ]]; then
-    if ! install -d -m 0755 -- "$bin_dir"; then
-      warn "无法创建目标目录 ${bin_dir}，已中止安装并保留现状。"
-      dc_cleanup_tmp
-      return 1
-    fi
-  fi
   if [[ -L "$bin" ]]; then
     warn "${bin} 在安装前变为符号链接，已拒绝覆盖并保留现状。"
     dc_cleanup_tmp
     return 1
   fi
-
-  tmp_target="${bin}.tmp.$$"
-  if [[ -L "$tmp_target" ]]; then
-    warn "临时目标路径 ${tmp_target} 是符号链接，已中止安装并保留现状。"
-    dc_cleanup_tmp
-    return 1
-  fi
-  if ! install -m 0755 -- "$staged" "$tmp_target"; then
-    rm -f -- "$tmp_target" 2>/dev/null || true
-    warn "写入临时二进制 ${tmp_target} 失败，已中止安装并保留现状。"
-    dc_cleanup_tmp
-    return 1
-  fi
-  if ! mv -f -- "$tmp_target" "$bin"; then
-    rm -f -- "$tmp_target" 2>/dev/null || true
+  if ! mv -f -- "$staged" "$bin"; then
     warn "原子替换 ${bin} 失败，已保留现状。"
     dc_cleanup_tmp
     return 1
@@ -10717,14 +10702,14 @@ dc_parse_domains() {
         DC_PARSED_DOMAINS+=("$host")
       fi
     else
+      local bare=${lower%%\?*}
+      bare=${bare%%#*}
       segs=()
-      IFS='/' read -r -a segs <<<"$lower"
+      IFS='/' read -r -a segs <<<"$bare"
       for seg in "${segs[@]}"; do
         seg=$(pb_trim "$seg")
         [[ -n "$seg" ]] || continue
         orig_seg=$seg
-        seg=${seg%%\?*}
-        seg=${seg%%#*}
         if [[ -z "$seg" ]] || ! dc_valid_domain "$seg"; then
           invalid_tokens+=("$orig_seg")
         elif [[ -z "${seen[$seg]+x}" ]]; then
@@ -10920,10 +10905,20 @@ dc_post_run_menu() {
   esac
 }
 
+dc_manual_input_truncated() {
+  local raw=$1
+  local LC_ALL=C
+  (( ${#raw} >= 4095 ))
+}
+
 dc_read_domains_loop() {
   local raw=''
   while true; do
     read_tty '请输入域名（支持 /、空格或逗号分隔，自动去除 https://，输入 0 返回）: ' raw
+    if dc_manual_input_truncated "$raw"; then
+      printf '输入达到终端单行上限（4095 字节），粘贴可能已被截断，请改用「2. 高级检测 → 从文本文件读取列表」。\n' >/dev/tty
+      continue
+    fi
     raw=$(pb_trim "$raw")
     if [[ -z "$raw" ]]; then
       printf '输入不能为空，请输入域名或输入 0 返回。\n' >/dev/tty
@@ -10946,6 +10941,10 @@ dc_run_manual_loop() {
     dc_show_post_run_box '域名检测已结束'
     while true; do
       read_tty '请选择 [1-3] 或直接输入域名继续检测: ' raw
+      if dc_manual_input_truncated "$raw"; then
+        printf '输入达到终端单行上限（4095 字节），粘贴可能已被截断，请改用「2. 高级检测 → 从文本文件读取列表」。\n' >/dev/tty
+        continue
+      fi
       raw=$(pb_trim "$raw")
       if [[ -z "$raw" ]]; then
         printf '输入不能为空，请选择 1-3 或直接输入域名。\n' >/dev/tty

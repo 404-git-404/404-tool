@@ -540,6 +540,28 @@ set -e
 (( cli_sym_rc != 0 )) || fail '--domain-check executed symlink binary'
 grep -Fq '符号链接' <<<"$cli_sym_out" || fail '--domain-check symlink warning missing'
 
+# 11. Regression checks: query-string slash not split into extra domain, 4095-byte paste guard,
+#     and staging in target bin directory independent of TMPDIR.
+(
+  # shellcheck disable=SC1091
+  source "$repo/debian-init.sh"
+  trap - EXIT ERR HUP INT TERM
+  dc_parse_domains 'alpha.example?next=/beta.example' || fail 'bare query URL failed to parse'
+  [[ "${#DC_PARSED_DOMAINS[@]}" -eq 1 && "${DC_PARSED_DOMAINS[0]}" == 'alpha.example' ]] ||
+    fail "query-string slash leaked extra domain: ${DC_PARSED_DOMAINS[*]}"
+  dc_parse_domains 'alpha.example#frag/beta.example' || fail 'bare fragment URL failed to parse'
+  [[ "${#DC_PARSED_DOMAINS[@]}" -eq 1 && "${DC_PARSED_DOMAINS[0]}" == 'alpha.example' ]] ||
+    fail "fragment slash leaked extra domain: ${DC_PARSED_DOMAINS[*]}"
+  long_paste=$(printf '%*s' 4095 '' | tr ' ' 'a')
+  dc_manual_input_truncated "$long_paste" || fail '4095-byte input was not detected as truncated'
+  short_paste=$(printf '%*s' 4094 '' | tr ' ' 'a')
+  if dc_manual_input_truncated "$short_paste"; then fail '4094-byte input falsely marked truncated'; fi
+  no_tmp_bin="$work/no-tmp-stage/domain-check"
+  TMPDIR="$work/nonexistent-tmpdir" DOMAIN_CHECK_BIN="$no_tmp_bin" DOMAIN_CHECK_RELEASE_BASE="${srv_base}/valid" \
+    dc_install_or_update >/dev/null 2>&1 || fail 'install depended on TMPDIR instead of target dir'
+  [[ -x "$no_tmp_bin" ]] || fail 'staged install did not place binary'
+)
+
 # Help text includes 12 and --domain-check.
 help_txt=$(bash "$repo/debian-init.sh" --help)
 grep -Fq '12 域名检测' <<<"$help_txt" || fail '--help missing 12 域名检测'
