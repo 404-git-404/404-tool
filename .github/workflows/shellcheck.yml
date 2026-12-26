@@ -280,9 +280,14 @@ jobs:
 
       - name: Run ShellCheck
         run: |
+          # Check debian-init.sh separately from the other sourcing tests so ShellCheck does not
+          # inline dozens of copies of debian-init.sh into one Haskell heap and hit runner OOM.
           shellcheck \
             tests/process-helper.sh \
             debian-init.sh \
+            tests/smartdns-test.sh
+          shellcheck \
+            tests/process-helper.sh \
             request-cloudflare-certificate.sh \
             tests/gg-status-container-test.sh \
             tests/fail2ban-test.sh \
@@ -291,7 +296,6 @@ jobs:
             tests/protocol-benchmark-container-test.sh \
             tests/protocol-benchmark-menu-test.sh \
             tests/domain-check-menu-test.sh \
-            tests/smartdns-test.sh \
             tests/ssh-public-key-test.sh \
             tests/swap-test.sh \
             tests/cleanup-test.sh \
