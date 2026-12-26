@@ -275,7 +275,7 @@ run_menu_scenario 'dc-quick-flow' '
   export DOMAIN_CHECK_BIN="'"$auto_bin"'"
   export DOMAIN_CHECK_RELEASE_BASE="'"${srv_base}/valid"'"
   replies=(
-    "12"
+    "3"
     "" "9" "1"
     "" "bad_dom" "https://First.Example/p?a=1#b，second.example"
     "" "bad_again" "third.example/first.example"
@@ -313,7 +313,7 @@ run_menu_scenario 'dc-outdated-flow' '
   export DOMAIN_CHECK_BIN="'"$outdated_bin"'"
   export DOMAIN_CHECK_RELEASE_BASE="'"${srv_base}/tampered"'"
   replies=(
-    "12"
+    "3"
     "1"
     "" "maybe" "n"
     "keep.example"
@@ -352,7 +352,7 @@ mkdir -p "$work/not-a-file-dir"
 run_menu_scenario 'dc-adv-flow' '
   export DOMAIN_CHECK_BIN="'"$test_bin"'"
   replies=(
-    "12"
+    "3"
     "2" "0"
     "2" "1"
     "2" "" "0" "257" "18446744073709551617" "0032"
@@ -390,7 +390,7 @@ mkdir -p "$rep_home_missing"
 run_menu_scenario 'dc-reports-missing' '
   export HOME="'"$rep_home_missing"'"
   export DOMAIN_CHECK_BIN="'"$test_bin"'"
-  replies=("12" "3" "" "9" "3")
+  replies=("3" "3" "" "9" "3")
   idx=0
   read_tty() {
     (( idx < ${#replies[@]} )) || fail "exhausted replies at: $1"
@@ -414,7 +414,7 @@ ln -s "$rep_home_pop/domain-check-logs/domain-check-20260812-000000.html" \
 run_menu_scenario 'dc-reports-pop' '
   export HOME="'"$rep_home_pop"'"
   export DOMAIN_CHECK_BIN="'"$test_bin"'"
-  replies=("12" "3" "3")
+  replies=("3" "3" "3")
   idx=0
   read_tty() {
     (( idx < ${#replies[@]} )) || fail "exhausted replies at: $1"
@@ -434,7 +434,7 @@ ln -s "$work/real-logs" "$rep_home_sym/domain-check-logs"
 run_menu_scenario 'dc-reports-sym' '
   export HOME="'"$rep_home_sym"'"
   export DOMAIN_CHECK_BIN="'"$test_bin"'"
-  replies=("12" "3" "3")
+  replies=("3" "3" "3")
   idx=0
   read_tty() {
     (( idx < ${#replies[@]} )) || fail "exhausted replies at: $1"
@@ -456,7 +456,7 @@ run_menu_scenario 'dc-manage-flow' '
   export DOMAIN_CHECK_BIN="'"$mgmt_bin"'"
   export DOMAIN_CHECK_RELEASE_BASE="'"${srv_base}/valid"'"
   replies=(
-    "12"
+    "3"
     "4" "0"
     "4" "1" "2"
     "4" "2" "" "maybe" "n" "2"
@@ -478,7 +478,7 @@ grep -Fxq 'keep-report' "$mgmt_home/domain-check-logs/domain-check-20260814-1200
 ln -s "$test_bin" "$work/mgmt/sym-uninstall"
 run_menu_scenario 'dc-manage-sym' '
   export DOMAIN_CHECK_BIN="'"$work/mgmt/sym-uninstall"'"
-  replies=("12" "4" "2" "3")
+  replies=("3" "4" "2" "3")
   idx=0
   read_tty() {
     (( idx < ${#replies[@]} )) || fail "exhausted replies at: $1"
@@ -549,6 +549,9 @@ grep -Fq '符号链接' <<<"$cli_sym_out" || fail '--domain-check symlink warnin
   dc_parse_domains 'alpha.example?next=/beta.example' || fail 'bare query URL failed to parse'
   [[ "${#DC_PARSED_DOMAINS[@]}" -eq 1 && "${DC_PARSED_DOMAINS[0]}" == 'alpha.example' ]] ||
     fail "query-string slash leaked extra domain: ${DC_PARSED_DOMAINS[*]}"
+  dc_parse_domains 'https://port443.example:443/path http://port80.example:80/ https://trailing.example.:443/p' || fail 'standard URL port or trailing dot failed to parse'
+  [[ "${#DC_PARSED_DOMAINS[@]}" -eq 3 && "${DC_PARSED_DOMAINS[0]}" == 'port443.example' && "${DC_PARSED_DOMAINS[1]}" == 'port80.example' && "${DC_PARSED_DOMAINS[2]}" == 'trailing.example' ]] || fail 'URL port/trailing dot normalization mismatch'
+  if dc_parse_domains 'https://nonstd.example:8443/path'; then fail 'non-standard URL port :8443 was not rejected'; fi
   dc_parse_domains 'alpha.example#frag/beta.example' || fail 'bare fragment URL failed to parse'
   [[ "${#DC_PARSED_DOMAINS[@]}" -eq 1 && "${DC_PARSED_DOMAINS[0]}" == 'alpha.example' ]] ||
     fail "fragment slash leaked extra domain: ${DC_PARSED_DOMAINS[*]}"
@@ -562,9 +565,9 @@ grep -Fq '符号链接' <<<"$cli_sym_out" || fail '--domain-check symlink warnin
   [[ -x "$no_tmp_bin" ]] || fail 'staged install did not place binary'
 )
 
-# Help text includes 12 and --domain-check.
+# Help text includes 3 and --domain-check.
 help_txt=$(bash "$repo/debian-init.sh" --help)
-grep -Fq '12 域名检测' <<<"$help_txt" || fail '--help missing 12 域名检测'
+grep -Fq '3 域名检测' <<<"$help_txt" || fail '--help missing 3 域名检测'
 grep -Fq -- '--domain-check' <<<"$help_txt" || fail '--help missing --domain-check'
 
-echo 'PASS: [12] domain-check menu, verified installer, cleaning/validation, reports, manage, and --domain-check CLI'
+echo 'PASS: [3] domain-check menu, verified installer, cleaning/validation, reports, manage, and --domain-check CLI'

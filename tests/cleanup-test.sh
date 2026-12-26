@@ -804,13 +804,25 @@ TEST
 
 if [[ "$(uname -s)" == Linux ]] && command -v script >/dev/null; then
   for mode in quick custom exit smartdns singbox fail2ban cleanup update; do
-    case "$mode" in quick) option=1;; custom) option=2;; exit) option=0;; smartdns) option=3;; singbox) option=4;; fail2ban) option=5;; cleanup) option=7;; update) option=6;; esac
-    printf '%s\n' "$option" | script -qec "bash -c 'source \"$repo/debian-init.sh\"; select_install_mode; echo selected=\$INSTALL_MODE'" /dev/null >"$test_dir/menu" ||
-      { cat "$test_dir/menu"; fail "menu option $option failed"; }
+    case "$mode" in
+      quick) input=$'1\n' ;;
+      custom) input=$'2\n' ;;
+      exit) input=$'0\n' ;;
+      smartdns) input=$'6\n1\n' ;;
+      singbox) input=$'6\n2\n' ;;
+      fail2ban) input=$'6\n3\n' ;;
+      update) input=$'6\n4\n' ;;
+      cleanup) input=$'7\n' ;;
+    esac
+    printf '%s' "$input" | script -qec "bash -c 'source \"$repo/debian-init.sh\"; select_install_mode; echo selected=\$INSTALL_MODE'" /dev/null >"$test_dir/menu" ||
+      { cat "$test_dir/menu"; fail "menu mode $mode failed"; }
     sed $'s/\033\\[[0-9;]*[A-Za-z]//g' "$test_dir/menu" >"$test_dir/menu.plain"
     grep -Fq '7. 系统清理' "$test_dir/menu.plain" || fail 'cleanup menu label missing'
-    grep -Fq '6. 仅更新系统' "$test_dir/menu.plain" || fail 'update menu label missing'
-    grep -Fq '4. 安装/升级 sing-box' "$test_dir/menu.plain" || fail 'sing-box menu label missing'
+    grep -Fq '6. 组件安装/更新（SmartDNS / sing-box / Fail2ban / 系统）' "$test_dir/menu.plain" || fail 'component menu label missing'
+    if [[ "$mode" == smartdns || "$mode" == singbox || "$mode" == fail2ban || "$mode" == update ]]; then
+      grep -Fq '4. 仅更新系统' "$test_dir/menu.plain" || fail 'update submenu label missing'
+      grep -Fq '2. 安装/升级 sing-box' "$test_dir/menu.plain" || fail 'sing-box submenu label missing'
+    fi
     if [[ "$mode" == exit ]]; then
       if grep -Fq 'selected=' "$test_dir/menu.plain"; then fail 'exit continued to dispatch'; fi
     else

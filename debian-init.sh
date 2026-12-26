@@ -9,7 +9,7 @@ export DEBIAN_FRONTEND=noninteractive
 export APT_LISTCHANGES_FRONTEND=none
 export LC_ALL=C
 
-readonly SCRIPT_VERSION='0.3.0'
+readonly SCRIPT_VERSION='0.3.1'
 readonly DEFAULT_SSH_PORT='53651'
 readonly APT_WAIT_MAX="${VPS_INIT_APT_WAIT:-1800}"
 readonly LOCK_FILE='/run/lock/vps-init.lock'
@@ -482,9 +482,9 @@ usage() {
   bash debian-init.sh
   bash debian-init.sh [选项]
 
-交互菜单：1 快速初始化、2 自定义初始化、3 SmartDNS、4 安装/升级 sing-box、5 Fail2ban、6 系统更新、7 清理、8 安全加固、9 重装为官方 Debian 13（会清空整机）、10 Google 地区检测、11 双机协议测速、12 域名检测、0 退出。
+交互菜单：1 快速初始化、2 自定义初始化、3 域名检测、4 Google 地区检测、5 双机协议测速、6 组件安装/更新（SmartDNS / sing-box / Fail2ban / 系统）、7 清理、8 安全加固、9 重装为官方 Debian 13（会清空整机）、0 退出。
 选项 9 只能从菜单进入：仅 KVM + amd64（BIOS 或 UEFI，UEFI 需关闭 Secure Boot），保留当前 IPv4/IPv6 和 root 公钥，两次确认后下载校验官方安装器并重启。
-选项 4 安装或升级 sing-box，配置通过检查后才重启；完整初始化只安装 sing-box，不创建节点。
+选项 6 → 2 安装或升级 sing-box，配置通过检查后才重启；完整初始化只安装 sing-box，不创建节点。
 
 默认流程：
   - Debian 12/13 amd64/arm64
@@ -517,7 +517,7 @@ usage() {
   --no-cloudflare-8443       删除本脚本管理的 Cloudflare 8443 规则/定时器
   --base-only                只完成系统更新和基础工具安装
   --smartdns-only            仅安装/更新 SmartDNS 并验证系统 DNS
-  --sing-box-only            安装/升级 sing-box（等同菜单 4）
+  --sing-box-only            安装/升级 sing-box（等同菜单 6 → 2）
   --fail2ban-only            仅安装/更新 Fail2ban 并验证 Jail
   --cleanup-only             系统清理，删除软件包和旧内核需分别确认
   --update-only              仅系统更新，保留 sing-box/SmartDNS hold，不安装初始化工具
@@ -7481,7 +7481,7 @@ print_server_banner() {
   printf 'Active guard: %s seconds beyond each idle window\n' \
     "$SERVER_ACTIVE_SESSION_TIMEOUT"
   printf '\nClient options (run on VPS-A):\n'
-  printf '  1) Run 404-tool (debian-init.sh) and select [11] -> [2]\n'
+  printf '  1) Run 404-tool (debian-init.sh) and select [5] -> [2]\n'
   printf '  2) bash debian-init.sh --protocol-benchmark <SERVER_IP> --port %s\n' "$PORT"
   printf '\nStop: Ctrl+C (cleanup is automatic)\n\n'
 }
@@ -9818,12 +9818,13 @@ pb_post_run_menu() {
 
 pb_flow_server() {
   local choice='' raw='' server_port='' allow_peer='' server_wait='600'
-  local normalized_ip='' pb_rc=0
+  local normalized_ip='' pb_rc=0 use_all_defaults=false
   local -a pb_args=()
   while true; do
     server_port=''
     allow_peer=''
     server_wait='600'
+    use_all_defaults=false
 
     if ui_tty_writable; then
       ui_use_target tty
@@ -9833,104 +9834,121 @@ pb_flow_server() {
         ui_menu_item 1 '随机分配空闲高端口（49152-65535）'
         ui_menu_item 2 '指定端口'
         ui_menu_item 0 '返回上级菜单' "$C_DIM"
+        ui_box_sep
+        ui_box_line '直接回车 = 全部默认（随机端口 + 不限 IP + 600 秒）' "$C_DIM"
         ui_box_bottom
       } >/dev/tty
       ui_use_target out
     fi
-    pb_read_choice '请选择 [0-2]: ' choice 0 2
-    case "$choice" in
-      0) PB_NEXT_ACTION=submenu; return 0 ;;
-      1) server_port='' ;;
-      2)
-        while true; do
-          read_tty '请输入监听端口（49152-65535）: ' raw
-          raw=$(pb_trim "$raw")
-          if [[ -z "$raw" ]]; then
-            printf '输入不能为空，请输入 49152-65535 之间的端口。\n' >/dev/tty
-            continue
-          fi
-          if pb_uint_in_range "$raw" 49152 65535; then
-            server_port=$(pb_normalize_uint "$raw")
-            break
-          fi
-          printf '端口无效，请输入 49152-65535 之间的整数。\n' >/dev/tty
-        done ;;
-    esac
+    while true; do
+      read_tty '请选择 [0-2]（直接回车 = 全部默认）: ' choice
+      choice=$(pb_trim "$choice")
+      if [[ -z "$choice" ]]; then
+        use_all_defaults=true
+        break
+      fi
+      if pb_uint_in_range "$choice" 0 2; then
+        choice=$(pb_normalize_uint "$choice")
+        break
+      fi
+      printf '无效选择，请输入 0-2 之间的编号，或直接回车使用全部默认。\n' >/dev/tty
+    done
 
-    if ui_tty_writable; then
-      ui_use_target tty
-      {
-        printf '\n'
-        ui_box_top 'UFW 临时放行策略'
-        ui_menu_item 1 '不限制对端 IP（临时放行端口）'
-        ui_menu_item 2 '仅允许指定对端 IP（临时 UFW 规则）'
-        ui_menu_item 0 '返回上级菜单' "$C_DIM"
-        ui_box_bottom
-      } >/dev/tty
-      ui_use_target out
-    fi
-    pb_read_choice '请选择 [0-2]: ' choice 0 2
-    case "$choice" in
-      0) PB_NEXT_ACTION=submenu; return 0 ;;
-      1) allow_peer='' ;;
-      2)
-        if ! command -v python3 >/dev/null 2>&1; then
-          local py_dep_rc=0
-          ensure_protocol_benchmark_dependencies server || py_dep_rc=$?
-          if (( py_dep_rc != 0 )); then
-            warn '缺少 python3，无法校验对端 IP 地址。'
-            PB_NEXT_ACTION='submenu'
-            return 0
-          fi
-        fi
-        while true; do
-          read_tty '请输入允许连接的对端 IPv4 或 IPv6 地址: ' raw
-          raw=$(pb_trim "$raw")
-          if [[ -z "$raw" ]]; then
-            printf '输入不能为空，请输入合法的 IPv4 或 IPv6 地址。\n' >/dev/tty
-            continue
-          fi
-          if [[ "$raw" =~ ^[0-9A-Fa-f:.]+$ && "$raw" == *[.:]* ]] &&
-            normalized_ip=$(python3 -c 'import ipaddress, sys; print(ipaddress.ip_address(sys.argv[1]))' "$raw" 2>/dev/null) &&
-            [[ -n "$normalized_ip" ]]; then
-            allow_peer=$normalized_ip
-            break
-          fi
-          printf 'IP 地址无效，请输入合法的 IPv4 或 IPv6 地址。\n' >/dev/tty
-        done ;;
-    esac
+    if [[ "$use_all_defaults" == false ]]; then
+      case "$choice" in
+        0) PB_NEXT_ACTION=submenu; return 0 ;;
+        1) server_port='' ;;
+        2)
+          while true; do
+            read_tty '请输入监听端口（49152-65535）: ' raw
+            raw=$(pb_trim "$raw")
+            if [[ -z "$raw" ]]; then
+              printf '输入不能为空，请输入 49152-65535 之间的端口。\n' >/dev/tty
+              continue
+            fi
+            if pb_uint_in_range "$raw" 49152 65535; then
+              server_port=$(pb_normalize_uint "$raw")
+              break
+            fi
+            printf '端口无效，请输入 49152-65535 之间的整数。\n' >/dev/tty
+          done ;;
+      esac
 
-    if ui_tty_writable; then
-      ui_use_target tty
-      {
-        printf '\n'
-        ui_box_top '首次连接等待超时'
-        ui_menu_item 1 '使用默认（600 秒）'
-        ui_menu_item 2 '自定义超时（30-3600 秒）'
-        ui_menu_item 0 '返回上级菜单' "$C_DIM"
-        ui_box_bottom
-      } >/dev/tty
-      ui_use_target out
+      if ui_tty_writable; then
+        ui_use_target tty
+        {
+          printf '\n'
+          ui_box_top 'UFW 临时放行策略'
+          ui_menu_item 1 '不限制对端 IP（临时放行端口）'
+          ui_menu_item 2 '仅允许指定对端 IP（临时 UFW 规则）'
+          ui_menu_item 0 '返回上级菜单' "$C_DIM"
+          ui_box_bottom
+        } >/dev/tty
+        ui_use_target out
+      fi
+      pb_read_choice '请选择 [0-2]: ' choice 0 2
+      case "$choice" in
+        0) PB_NEXT_ACTION=submenu; return 0 ;;
+        1) allow_peer='' ;;
+        2)
+          if ! command -v python3 >/dev/null 2>&1; then
+            local py_dep_rc=0
+            ensure_protocol_benchmark_dependencies server || py_dep_rc=$?
+            if (( py_dep_rc != 0 )); then
+              warn '缺少 python3，无法校验对端 IP 地址。'
+              PB_NEXT_ACTION='submenu'
+              return 0
+            fi
+          fi
+          while true; do
+            read_tty '请输入允许连接的对端 IPv4 或 IPv6 地址: ' raw
+            raw=$(pb_trim "$raw")
+            if [[ -z "$raw" ]]; then
+              printf '输入不能为空，请输入合法的 IPv4 或 IPv6 地址。\n' >/dev/tty
+              continue
+            fi
+            if [[ "$raw" =~ ^[0-9A-Fa-f:.]+$ && "$raw" == *[.:]* ]] &&
+              normalized_ip=$(python3 -c 'import ipaddress, sys; print(ipaddress.ip_address(sys.argv[1]))' "$raw" 2>/dev/null) &&
+              [[ -n "$normalized_ip" ]]; then
+              allow_peer=$normalized_ip
+              break
+            fi
+            printf 'IP 地址无效，请输入合法的 IPv4 或 IPv6 地址。\n' >/dev/tty
+          done ;;
+      esac
+
+      if ui_tty_writable; then
+        ui_use_target tty
+        {
+          printf '\n'
+          ui_box_top '首次连接等待超时'
+          ui_menu_item 1 '使用默认（600 秒）'
+          ui_menu_item 2 '自定义超时（30-3600 秒）'
+          ui_menu_item 0 '返回上级菜单' "$C_DIM"
+          ui_box_bottom
+        } >/dev/tty
+        ui_use_target out
+      fi
+      pb_read_choice '请选择 [0-2]: ' choice 0 2
+      case "$choice" in
+        0) PB_NEXT_ACTION=submenu; return 0 ;;
+        1) server_wait='600' ;;
+        2)
+          while true; do
+            read_tty '请输入首次连接等待超时（30-3600 秒）: ' raw
+            raw=$(pb_trim "$raw")
+            if [[ -z "$raw" ]]; then
+              printf '输入不能为空，请输入 30-3600 之间的秒数。\n' >/dev/tty
+              continue
+            fi
+            if pb_uint_in_range "$raw" 30 3600; then
+              server_wait=$(pb_normalize_uint "$raw")
+              break
+            fi
+            printf '超时秒数无效，请输入 30-3600 之间的整数。\n' >/dev/tty
+          done ;;
+      esac
     fi
-    pb_read_choice '请选择 [0-2]: ' choice 0 2
-    case "$choice" in
-      0) PB_NEXT_ACTION=submenu; return 0 ;;
-      1) server_wait='600' ;;
-      2)
-        while true; do
-          read_tty '请输入首次连接等待超时（30-3600 秒）: ' raw
-          raw=$(pb_trim "$raw")
-          if [[ -z "$raw" ]]; then
-            printf '输入不能为空，请输入 30-3600 之间的秒数。\n' >/dev/tty
-            continue
-          fi
-          if pb_uint_in_range "$raw" 30 3600; then
-            server_wait=$(pb_normalize_uint "$raw")
-            break
-          fi
-          printf '超时秒数无效，请输入 30-3600 之间的整数。\n' >/dev/tty
-        done ;;
-    esac
 
     if ui_tty_writable; then
       ui_use_target tty
@@ -10695,6 +10713,12 @@ dc_parse_domains() {
       host=${host%%/*}
       host=${host%%\?*}
       host=${host%%#*}
+      if [[ "$lower" == https://* ]]; then
+        host=${host%:443}
+      else
+        host=${host%:80}
+      fi
+      host=${host%.}
       if [[ -z "$host" ]] || ! dc_valid_domain "$host"; then
         invalid_tokens+=("$chunk")
       elif [[ -z "${seen[$host]+x}" ]]; then
@@ -11327,6 +11351,40 @@ run_domain_check_cli() {
   return "$rc"
 }
 
+select_component_mode() {
+  local choice=''
+  while true; do
+    if ui_tty_writable; then
+      ui_use_target tty
+      {
+        printf '\n'
+        ui_box_top '组件安装/更新'
+        ui_menu_item 1 '仅安装/更新 SmartDNS'
+        ui_menu_item 2 '安装/升级 sing-box'
+        ui_menu_item 3 '仅安装/更新 Fail2ban'
+        ui_menu_item 4 '仅更新系统'
+        ui_menu_item 0 '返回主菜单' "$C_DIM"
+        ui_box_bottom
+      } >/dev/tty
+      ui_use_target out
+    fi
+    read_tty '请选择 [0-4]: ' choice
+    choice=$(pb_trim "$choice")
+    if [[ -z "$choice" ]]; then
+      printf '输入不能为空，请输入 0-4 之间的编号。\n' >/dev/tty
+      continue
+    fi
+    case "$choice" in
+      1) INSTALL_MODE=smartdns; return 0 ;;
+      2) INSTALL_MODE=singbox; return 0 ;;
+      3) INSTALL_MODE=fail2ban; return 0 ;;
+      4) INSTALL_MODE=update; return 0 ;;
+      0) INSTALL_MODE=''; return 1 ;;
+      *) printf '无效选择，请输入 0-4 之间的编号。\n' >/dev/tty ;;
+    esac
+  done
+}
+
 select_install_mode() {
   [[ -z "$INSTALL_MODE" ]] || return 0
   local choice=''
@@ -11338,42 +11396,40 @@ select_install_mode() {
         ui_box_top "404-tool · debian-init.sh v$SCRIPT_VERSION"
         ui_menu_item 1 '快速初始化'
         ui_menu_item 2 '自定义初始化'
-        ui_menu_item 3 '仅安装/更新 SmartDNS'
-        ui_menu_item 4 '安装/升级 sing-box'
-        ui_menu_item 5 '仅安装/更新 Fail2ban'
-        ui_menu_item 6 '仅更新系统'
+        ui_menu_item 3 '域名检测（TLS 1.3 / X25519 / H2）'
+        ui_menu_item 4 'Google 地区检测'
+        ui_menu_item 5 '双机协议测速（TCP / UDP 链路基准）'
+        ui_menu_item 6 '组件安装/更新（SmartDNS / sing-box / Fail2ban / 系统）'
         ui_menu_item 7 '系统清理'
         ui_menu_item 8 '安全加固（体检 → 建议 → 确认后执行）' "$C_YELLOW"
         ui_menu_item 9 '重装为官方 Debian 13（会清空整机）' "${C_BOLD}${C_RED}"
-        ui_menu_item 10 'Google 地区检测'
-        ui_menu_item 11 '双机协议测速（TCP / UDP 链路基准）'
-        ui_menu_item 12 '域名检测（TLS 1.3 / X25519 / H2）'
         ui_menu_item 0 '退出' "$C_DIM"
         ui_box_bottom
       } >/dev/tty
       ui_use_target out
     fi
-    read_tty '请选择 [0-12]: ' choice
+    read_tty '请选择 [0-9]: ' choice
     choice=$(pb_trim "$choice")
     if [[ -z "$choice" ]]; then
-      printf '输入不能为空，请输入 0-12 之间的编号。\n' >/dev/tty
+      printf '输入不能为空，请输入 0-9 之间的编号。\n' >/dev/tty
       continue
     fi
     case "$choice" in
       1) INSTALL_MODE=quick; return 0 ;;
       2) INSTALL_MODE=custom; return 0 ;;
-      0) exit 0 ;;
-      3) INSTALL_MODE=smartdns; return 0 ;;
-      4) INSTALL_MODE=singbox; return 0 ;;
-      5) INSTALL_MODE=fail2ban; return 0 ;;
-      6) INSTALL_MODE=update; return 0 ;;
+      3) INSTALL_MODE='domain-check'; return 0 ;;
+      4) INSTALL_MODE=google-region; return 0 ;;
+      5) INSTALL_MODE='protocol-benchmark'; return 0 ;;
+      6)
+        if select_component_mode; then
+          return 0
+        fi
+        ;;
       7) INSTALL_MODE=cleanup; return 0 ;;
       8) INSTALL_MODE=hardening; return 0 ;;
       9) INSTALL_MODE=reinstall; return 0 ;;
-      10) INSTALL_MODE=google-region; return 0 ;;
-      11) INSTALL_MODE='protocol-benchmark'; return 0 ;;
-      12) INSTALL_MODE='domain-check'; return 0 ;;
-      *) printf '无效选择，请输入 0-12 之间的编号。\n' >/dev/tty ;;
+      0) exit 0 ;;
+      *) printf '无效选择，请输入 0-9 之间的编号。\n' >/dev/tty ;;
     esac
   done
 }

@@ -142,7 +142,7 @@ var reportTemplate = template.Must(template.New("report").Funcs(template.FuncMap
 			return "pass"
 		case "FAIL":
 			return "fail"
-		case "WARN":
+		case "WARN", "MED", "CROSS", "HTTP", "INVALID", "NO-LOC", "WWW":
 			return "warn"
 		case "HIGH":
 			return "high"

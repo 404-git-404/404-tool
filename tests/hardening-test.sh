@@ -78,8 +78,8 @@ expect_bash_failure 'errexit probe' errexit_probe
 
 # Preserve the real prompt renderer before the menu tests replace read_tty.
 eval "render_$(declare -f read_tty)"
-# Actual menu, including an invalid choice and exit 0.
-for mapping in 1:quick 2:custom 3:smartdns 4:singbox 5:fail2ban 6:update 7:cleanup 8:hardening 9:reinstall 10:google-region 11:protocol-benchmark 12:domain-check; do
+# Actual menu, including component submenu [6], invalid choice, and exit 0.
+for mapping in 1:quick 2:custom 3:domain-check 4:google-region 5:protocol-benchmark 7:cleanup 8:hardening 9:reinstall; do
   INSTALL_MODE=''
   read_tty() { printf -v "$2" '%s' "${mapping%%:*}"; }
   select_install_mode
@@ -87,11 +87,27 @@ for mapping in 1:quick 2:custom 3:smartdns 4:singbox 5:fail2ban 6:update 7:clean
 done
 grep -Fq '0. 退出' "$work/tty"
 grep -Fq '9. 重装为官方 Debian 13（会清空整机）' "$work/tty" || fail 'menu lacks option 9'
+for mapping in 1:smartdns 2:singbox 3:fail2ban 4:update; do
+  INSTALL_MODE='' replies=0
+  read_tty() { replies=$((replies + 1)); if (( replies == 1 )); then printf -v "$2" 6; else printf -v "$2" '%s' "${mapping%%:*}"; fi; }
+  select_install_mode
+  [[ "$INSTALL_MODE" == "${mapping#*:}" && "$replies" == 2 ]] || fail "component submenu $mapping"
+done
+grep -Fq '0. 返回主菜单' "$work/tty" || fail 'component submenu lacks return item'
 (
   INSTALL_MODE='' replies=0
-  read_tty() { replies=$((replies + 1)); if (( replies == 1 )); then printf -v "$2" 13; else printf -v "$2" 3; fi; }
+  read_tty() {
+    replies=$((replies + 1))
+    case "$replies" in
+      1) printf -v "$2" 10 ;;
+      2) printf -v "$2" 6 ;;
+      3) printf -v "$2" 0 ;;
+      4) printf -v "$2" 6 ;;
+      5) printf -v "$2" 1 ;;
+    esac
+  }
   select_install_mode
-  [[ "$INSTALL_MODE" == smartdns && "$replies" == 2 ]]
+  [[ "$INSTALL_MODE" == smartdns && "$replies" == 5 ]]
 )
 (INSTALL_MODE=''; read_tty() { printf -v "$2" 0; }; select_install_mode; fail 'exit did not exit')
 

@@ -257,19 +257,37 @@ acquire_lock() { echo 'unexpected lock'; exit 92; }
 run_google_region_check() { printf '\nGoogle check reached\n'; }
 main
 PROBE
-  printf '10\n3\n' | env -u NO_COLOR TERM=xterm-256color script -qec \
+  printf '4\n3\n' | env -u NO_COLOR TERM=xterm-256color script -qec \
     "bash \"$work/menu-probe.sh\"" /dev/null >"$work/pty-color.out"
-  tr -d '\r' <"$work/pty-color.out" | grep -Fxq 'Google check reached' || fail 'menu [10] did not dispatch'
-  grep -Fq '请选择 [0-12]: ' "$work/pty-color.out" || fail 'menu prompt does not include 12'
+  tr -d '\r' <"$work/pty-color.out" | grep -Fxq 'Google check reached' || fail 'menu [4] did not dispatch'
+  grep -Fq '请选择 [0-9]: ' "$work/pty-color.out" || fail 'menu prompt does not include 0-9'
   has_escape "$work/pty-color.out" || fail 'PTY menu did not emit ANSI color codes'
   tr -d '\r' <"$work/pty-color.out" | strip_ansi | grep -E '^[╭│├╰]' >"$work/pty-menu-box.txt"
   [[ -s "$work/pty-menu-box.txt" ]] || fail 'PTY menu box missing'
   check_uniform_width "$work/pty-menu-box.txt" 72
-  grep -Eq '^│ 10\. Google 地区检测 +│$' "$work/pty-menu-box.txt" || fail 'menu [10] must fit on one row'
-  grep -Eq '^│ 11\. 双机协议测速（TCP / UDP 链路基准） +│$' "$work/pty-menu-box.txt" || fail 'menu [11] must fit on one row'
-  grep -Eq '^│ 12\. 域名检测（TLS 1\.3 / X25519 / H2） +│$' "$work/pty-menu-box.txt" || fail 'menu [12] must fit on one row'
+  grep -Eq '^│ 3\. 域名检测（TLS 1\.3 / X25519 / H2） +│$' "$work/pty-menu-box.txt" || fail 'menu [3] must fit on one row'
+  grep -Eq '^│ 4\. Google 地区检测 +│$' "$work/pty-menu-box.txt" || fail 'menu [4] must fit on one row'
+  grep -Eq '^│ 5\. 双机协议测速（TCP / UDP 链路基准） +│$' "$work/pty-menu-box.txt" || fail 'menu [5] must fit on one row'
+  grep -Eq '^│ 6\. 组件安装/更新（SmartDNS / sing-box / Fail2ban / 系统） +│$' "$work/pty-menu-box.txt" || fail 'menu [6] must fit on one row'
 
-  # [11] submenu box alignment at 72 columns and narrow 44 columns, and non-TTY emits no ANSI escapes.
+  # [6] component submenu box alignment at 72 columns and narrow 44 columns.
+  for comp_width in 72 44; do
+    cat >"$work/comp-submenu-probe.sh" <<PROBE
+source "$repo/debian-init.sh"
+UI_WIDTH=$comp_width
+preflight() { echo 'unexpected preflight'; exit 91; }
+acquire_lock() { echo 'unexpected lock'; exit 92; }
+main
+PROBE
+    printf '6\n0\n0\n' | env -u NO_COLOR TERM=xterm-256color script -qec \
+      "bash \"$work/comp-submenu-probe.sh\"" /dev/null >"$work/pty-comp-$comp_width.out"
+    tr -d '\r' <"$work/pty-comp-$comp_width.out" | strip_ansi | grep -E '^[╭│├╰]' >"$work/pty-comp-$comp_width-box.txt"
+    [[ -s "$work/pty-comp-$comp_width-box.txt" ]] || fail "PTY [6] submenu box missing at width $comp_width"
+    check_uniform_width "$work/pty-comp-$comp_width-box.txt" "$comp_width"
+    grep -Fq '请选择 [0-4]: ' "$work/pty-comp-$comp_width.out" || fail "[6] submenu prompt missing at width $comp_width"
+  done
+
+  # [5] submenu box alignment at 72 columns and narrow 44 columns, and non-TTY emits no ANSI escapes.
   for pb_width in 72 44; do
     cat >"$work/pb-submenu-probe.sh" <<PROBE
 source "$repo/debian-init.sh"
@@ -278,12 +296,12 @@ preflight() { echo 'unexpected preflight'; exit 91; }
 acquire_lock() { echo 'unexpected lock'; exit 92; }
 main
 PROBE
-    printf '11\n0\n0\n' | env -u NO_COLOR TERM=xterm-256color script -qec \
+    printf '5\n0\n0\n' | env -u NO_COLOR TERM=xterm-256color script -qec \
       "bash \"$work/pb-submenu-probe.sh\"" /dev/null >"$work/pty-pb-$pb_width.out"
     tr -d '\r' <"$work/pty-pb-$pb_width.out" | strip_ansi | grep -E '^[╭│├╰]' >"$work/pty-pb-$pb_width-box.txt"
-    [[ -s "$work/pty-pb-$pb_width-box.txt" ]] || fail "PTY [11] submenu box missing at width $pb_width"
+    [[ -s "$work/pty-pb-$pb_width-box.txt" ]] || fail "PTY [5] submenu box missing at width $pb_width"
     check_uniform_width "$work/pty-pb-$pb_width-box.txt" "$pb_width"
-    grep -Fq '请选择 [0-3]: ' "$work/pty-pb-$pb_width.out" || fail "[11] submenu prompt missing at width $pb_width"
+    grep -Fq '请选择 [0-3]: ' "$work/pty-pb-$pb_width.out" || fail "[5] submenu prompt missing at width $pb_width"
   done
   (
     export NO_COLOR=1 TERM=xterm-256color
@@ -306,7 +324,7 @@ PROBE
     done
   )
 
-  # [12] submenu box alignment at 72 columns and narrow 44 columns, and non-TTY emits no ANSI escapes.
+  # [3] submenu box alignment at 72 columns and narrow 44 columns, and non-TTY emits no ANSI escapes.
   for dc_width in 72 44; do
     cat >"$work/dc-submenu-probe.sh" <<PROBE
 source "$repo/debian-init.sh"
@@ -316,12 +334,12 @@ preflight() { echo 'unexpected preflight'; exit 91; }
 acquire_lock() { echo 'unexpected lock'; exit 92; }
 main
 PROBE
-    printf '12\n0\n0\n' | env -u NO_COLOR TERM=xterm-256color script -qec \
+    printf '3\n0\n0\n' | env -u NO_COLOR TERM=xterm-256color script -qec \
       "bash \"$work/dc-submenu-probe.sh\"" /dev/null >"$work/pty-dc-$dc_width.out"
     tr -d '\r' <"$work/pty-dc-$dc_width.out" | strip_ansi | grep -E '^[╭│├╰]' >"$work/pty-dc-$dc_width-box.txt"
-    [[ -s "$work/pty-dc-$dc_width-box.txt" ]] || fail "PTY [12] submenu box missing at width $dc_width"
+    [[ -s "$work/pty-dc-$dc_width-box.txt" ]] || fail "PTY [3] submenu box missing at width $dc_width"
     check_uniform_width "$work/pty-dc-$dc_width-box.txt" "$dc_width"
-    grep -Fq '请选择 [0-4]: ' "$work/pty-dc-$dc_width.out" || fail "[12] submenu prompt missing at width $dc_width"
+    grep -Fq '请选择 [0-4]: ' "$work/pty-dc-$dc_width.out" || fail "[3] submenu prompt missing at width $dc_width"
   done
   (
     export NO_COLOR=1 TERM=xterm-256color
