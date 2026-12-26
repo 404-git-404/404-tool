@@ -37,13 +37,13 @@ run_menu_scenario() {
   return "$rc"
 }
 
-# 1. Main menu [0-12]: empty input and invalid input re-ask; [10] end menu loop (2 re-run, 1 main, 3 exit)
-#    plus empty/invalid re-ask in [10] end menu.
-run_menu_scenario 'menu10-loop' '
-  replies=("" "   " "13" "abc" "10" "" "9" "2" "1" "10" "3")
+# 1. Main menu [0-9]: empty input and invalid input re-ask; [4] end menu loop (2 re-run, 1 main, 3 exit)
+#    plus empty/invalid re-ask in [4] end menu.
+run_menu_scenario 'menu4-loop' '
+  replies=("" "   " "10" "abc" "4" "" "9" "2" "1" "4" "3")
   idx=0
   read_tty() {
-    printf "%s\n" "$1" >>"$work/menu10-loop.prompts"
+    printf "%s\n" "$1" >>"$work/menu4-loop.prompts"
     if (( idx >= ${#replies[@]} )); then
       fail "exhausted replies at prompt: $1"
     fi
@@ -51,29 +51,30 @@ run_menu_scenario 'menu10-loop' '
     idx=$((idx + 1))
   }
   run_google_region_check() {
-    echo "google-check" >>"$work/menu10-loop.calls"
+    echo "google-check" >>"$work/menu4-loop.calls"
     echo "YouTube: NOT_CN [US]"
   }
   main
   [[ "$idx" == "${#replies[@]}" ]] || fail "unused replies: $idx/${#replies[@]}"
-' || { cat "$work/menu10-loop.out" "$work/menu10-loop.err" >&2; fail 'menu10-loop failed'; }
-[[ "$(grep -Fxc 'google-check' "$work/menu10-loop.calls")" == 3 ]] || fail '[10] did not run 3 times (initial + retry + return-then-reenter)'
-grep -Fq '请选择 [0-12]: ' "$work/menu10-loop.prompts" || fail 'main menu prompt missing [0-12]'
-grep -Fq '请选择 [1-3]: ' "$work/menu10-loop.prompts" || fail '[10] end menu prompt missing [1-3]'
-grep -Fq '输入不能为空，请输入 0-12 之间的编号。' "$work/tty" || fail 'main menu did not reject empty Enter'
-grep -Fq '无效选择，请输入 0-12 之间的编号。' "$work/tty" || fail 'main menu did not reject invalid choice'
-grep -Fq '输入不能为空，请输入 1-3 之间的编号。' "$work/tty" || fail '[10] end menu did not reject empty Enter'
-grep -Fq '无效选择，请输入 1-3 之间的编号。' "$work/tty" || fail '[10] end menu did not reject invalid choice'
-grep -Fq '11. 双机协议测速（TCP / UDP 链路基准）' "$work/tty" || fail 'main menu missing [11] item'
+' || { cat "$work/menu4-loop.out" "$work/menu4-loop.err" >&2; fail 'menu4-loop failed'; }
+[[ "$(grep -Fxc 'google-check' "$work/menu4-loop.calls")" == 3 ]] || fail '[4] did not run 3 times (initial + retry + return-then-reenter)'
+grep -Fq '请选择 [0-9]: ' "$work/menu4-loop.prompts" || fail 'main menu prompt missing [0-9]'
+grep -Fq '请选择 [1-3]: ' "$work/menu4-loop.prompts" || fail '[4] end menu prompt missing [1-3]'
+grep -Fq '输入不能为空，请输入 0-9 之间的编号。' "$work/tty" || fail 'main menu did not reject empty Enter'
+grep -Fq '无效选择，请输入 0-9 之间的编号。' "$work/tty" || fail 'main menu did not reject invalid choice'
+grep -Fq '输入不能为空，请输入 1-3 之间的编号。' "$work/tty" || fail '[4] end menu did not reject empty Enter'
+grep -Fq '无效选择，请输入 1-3 之间的编号。' "$work/tty" || fail '[4] end menu did not reject invalid choice'
+grep -Fq '5. 双机协议测速（TCP / UDP 链路基准）' "$work/tty" || fail 'main menu missing [5] item'
 
-# 2. [11] -> [1] server flow: custom port (leading zero 054321 -> 54321), IPv6 allow-peer canonicalization,
-#    custom wait (0080 -> 80), empty/invalid re-asks, confirm n -> submenu, confirm y -> run,
-#    child non-zero exit does not crash ERR trap, post-run 3 (Plan A restart re-asks params), then 1 -> main -> 0 exit.
+# 2. [5] -> [1] server flow: custom port (leading zero 054321 -> 54321), IPv6 allow-peer canonicalization,
+#    custom wait (0080 -> 80), invalid re-asks, confirm n -> submenu, confirm y -> run,
+#    child non-zero exit does not crash ERR trap, post-run 3 (Plan A restart) with one-click Enter default
+#    skipping steps 2 & 3 straight to strict [y/n] confirmation, then 1 -> main -> 0 exit.
 run_menu_scenario 'pb-server-flow' '
   replies=(
-    "11"
+    "5"
     "" "9" "1"
-    "" "2" "" "80" "054321"
+    "9" "2" "" "80" "054321"
     "2" "" "999.0.0.1" "2001:0DB8:0000:0000::0001"
     "2" "" "10" "0080"
     "" "maybe" "n"
@@ -83,10 +84,8 @@ run_menu_scenario 'pb-server-flow' '
     "2" "0080"
     "y"
     "" "5" "3"
-    "1"
-    "1"
-    "1"
-    "y"
+    ""
+    "" "maybe" "y"
     "1"
     "0"
   )
@@ -116,12 +115,13 @@ run_menu_scenario 'pb-server-flow' '
 grep -Fxq 'run:--server --server-wait 80 --port 54321 --allow-peer 2001:db8::1' "$work/pb-server-flow.calls" ||
   fail 'server flow did not normalize port/wait/IPv6 or pass expected args'
 grep -Fxq 'run:--server --server-wait 600' "$work/pb-server-flow.calls" ||
-  fail 'server flow Plan A restart (3) did not re-prompt and apply new params'
+  fail 'server flow one-click Enter default did not skip to defaults and run --server-wait 600'
+grep -Fq '请选择 [0-2]（直接回车 = 全部默认）: ' "$work/pb-server-flow.prompts" || fail 'server step-1 one-click default prompt missing'
 grep -Fq '临时服务端配置确认' "$work/tty" || fail 'server confirmation box missing'
 grep -Fq '临时服务端已退出（退出码 1）。' "$work/pb-server-flow.err" || fail 'non-zero server exit warning missing'
 if grep -Fq '步骤“' "$work/pb-server-flow.err"; then fail 'outer ERR trap fired on child non-zero exit'; fi
 
-# 3. [11] -> [2] client flow: peer & port validation + 0 return + bandwidth presets & custom (0100 -> 100, reject >100000)
+# 3. [5] -> [2] client flow: peer & port validation + 0 return + bandwidth presets & custom (0100 -> 100, reject >100000)
 #    + deep mode + baseline detection (absent vs present) + strict [y/n] + Plan A restart + 4 exit.
 client_state="$work/client-state"
 mkdir -p "$client_state"
@@ -140,7 +140,7 @@ JSON
 run_menu_scenario 'pb-client-flow' '
   export PROTOCOL_BENCHMARK_STATE_DIR="'"$client_state"'"
   replies=(
-    "11"
+    "5"
     "2"
     "0"
     "2"
@@ -193,7 +193,7 @@ empty_state="$work/empty-state"
 mkdir -p "$empty_state"
 run_menu_scenario 'pb-history-empty' '
   export PROTOCOL_BENCHMARK_STATE_DIR="'"$empty_state"'"
-  replies=("11" "3" "" "1" "" "198.51.100.7" "1" "3")
+  replies=("5" "3" "" "1" "" "198.51.100.7" "1" "3")
   idx=0
   read_tty() {
     printf "%s\n" "$1" >>"$work/pb-history-empty.prompts"
@@ -226,7 +226,7 @@ ln -s "$pop_state/history/$pop_key" "$pop_state/history/peer-3139322E302E322E31"
 
 run_menu_scenario 'pb-history-pop' '
   export PROTOCOL_BENCHMARK_STATE_DIR="'"$pop_state"'"
-  replies=("11" "3" "1" "2" "" "101" "015" "2" "0" "0")
+  replies=("5" "3" "1" "2" "" "101" "015" "2" "0" "0")
   idx=0
   read_tty() {
     printf "%s\n" "$1" >>"$work/pb-history-pop.prompts"
@@ -252,7 +252,7 @@ mkdir -p "$sym_state" "$work/real-hist"
 ln -s "$work/real-hist" "$sym_state/history"
 run_menu_scenario 'pb-history-symlink' '
   export PROTOCOL_BENCHMARK_STATE_DIR="'"$sym_state"'"
-  replies=("11" "3" "0" "0")
+  replies=("5" "3" "0" "0")
   idx=0
   read_tty() {
     (( idx < ${#replies[@]} )) || fail "exhausted replies at: $1"
@@ -521,4 +521,4 @@ CHILD
   pb_path_has_symlink_component $'/tmp/valid\n/injected' || fail 'Fix2 #6 newline path was not rejected'
 ) || fail 'P1-7/P1-9 outer validator and symlink tests failed'
 
-echo 'PASS: menu [0-12], [10] loop, [11] interactive flows, strict validation, CLI passthrough, lock isolation'
+echo 'PASS: menu [0-9], [4] loop, [5] interactive flows, one-click server defaults, strict validation, CLI passthrough, lock isolation'

@@ -296,8 +296,11 @@ func TestParseDomainsAndConcurrency(t *testing.T) {
 	if err != nil || defaultConfig.Concurrency != 24 || defaultConfig.DNSConcurrency != 24 || defaultConfig.ReadyConcurrency != 4 {
 		t.Fatalf("default concurrency: workers=%d dns=%d ready=%d err=%v", defaultConfig.Concurrency, defaultConfig.DNSConcurrency, defaultConfig.ReadyConcurrency, err)
 	}
-	if defaultConfig.ResponseHeaderTimeout != 2*time.Second || defaultConfig.HTTPTimeout != 2500*time.Millisecond {
+	if defaultConfig.ResponseHeaderTimeout != 4*time.Second || defaultConfig.HTTPTimeout != 6*time.Second {
 		t.Fatalf("unexpected HTTP budgets: headers=%v overall=%v", defaultConfig.ResponseHeaderTimeout, defaultConfig.HTTPTimeout)
+	}
+	if defaultConfig.HTTPTimeout < defaultConfig.TLSTimeout {
+		t.Fatalf("HTTPTimeout (%v) must be >= TLSTimeout (%v)", defaultConfig.HTTPTimeout, defaultConfig.TLSTimeout)
 	}
 	if defaultConfig.TCPTimeout != 2500*time.Millisecond || defaultConfig.AuxDNSTimeout != 2*time.Second {
 		t.Fatalf("unexpected TCP/AuxDNS timeouts: tcp=%v auxDNS=%v", defaultConfig.TCPTimeout, defaultConfig.AuxDNSTimeout)
@@ -506,10 +509,10 @@ func TestH2FailureSkipsReadyButKeepsHTTPDiagnostics(t *testing.T) {
 	}
 }
 
-func TestCertificateFailureSkipsReadyButKeepsHTTPDiagnostics(t *testing.T) {
+func TestCertificateFailureSkipsReadyAndFollowsInjectedClock(t *testing.T) {
 	const domain = "expired-for-detector.test"
 	server := startTLSServer(t, domain, []tls.CurveID{tls.X25519}, http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
-		writer.WriteHeader(http.StatusNoContent)
+		t.Error("HTTP must be skipped after strict certificate expiry failure")
 	}))
 	cfg := configForServer(server, &fakeResolver{ipv4: []net.IP{net.ParseIP("127.0.0.1")}})
 	cfg.Now = func() time.Time { return time.Now().Add(90 * 24 * time.Hour) }
@@ -522,14 +525,14 @@ func TestCertificateFailureSkipsReadyButKeepsHTTPDiagnostics(t *testing.T) {
 	detector, _ := New(cfg)
 	result := detector.Check(context.Background(), domain)
 
-	if result.TLS13 != Pass || result.X25519 != Pass || result.H2 != Pass || result.CertDays != "FAIL" || result.ReadyMS != "-" || result.HTTP != "204" || result.Result != Fail {
-		t.Fatalf("certificate failure diagnostics changed: %+v", result)
+	if result.TLS13 != Pass || result.X25519 != Pass || result.H2 != Pass || result.CertDays != "FAIL" || result.ReadyMS != "-" || result.HTTP != "-" || result.Result != Fail {
+		t.Fatalf("certificate expiry diagnostics changed: %+v", result)
 	}
 	if !containsReason(result, "证书链、有效期或主机名验证失败") || containsReason(result, "连接就绪计时样本不足") {
 		t.Fatalf("unexpected certificate failure reasons: %+v", result.Reasons)
 	}
 	if dials.Load() != 3 {
-		t.Fatalf("certificate failure invoked READY probes: dials=%d, want TCP + PRIMARY + HTTP", dials.Load())
+		t.Fatalf("certificate failure dials = %d, want TCP + strict PRIMARY + diagnostic PRIMARY", dials.Load())
 	}
 }
 
@@ -1042,7 +1045,7 @@ func TestHTTPHeadersOnlyRetryRedirectAndCDN(t *testing.T) {
 	if status != Warn || code != "WWW" {
 		t.Fatalf("unexpected redirect: %s %s", status, code)
 	}
-	cdn, _ := detectCDN("", outcome.Header)
+	cdn, _ := detectCDN(nil, outcome.Header, nil, true)
 	if cdn != "HIGH" {
 		t.Fatalf("unexpected CDN result: %s", cdn)
 	}
@@ -1299,8 +1302,11 @@ func TestNonCertificateTLSFailureSkipsDiagnosticProbe(t *testing.T) {
 	detector, _ := New(cfg)
 	result := detector.Check(context.Background(), domain)
 
-	if result.Result != Fail || result.TLS13 != Fail || result.X25519 != Fail || result.H2 != Fail || result.CertDays != "FAIL" || result.ReadyMS != "-" || result.HTTP != "-" {
+	if result.Result != Fail || result.TLS13 != Fail || result.X25519 != "-" || result.H2 != "-" || result.CertDays != "-" || result.ReadyMS != "-" || result.HTTP != "-" {
 		t.Fatalf("non-certificate TLS failure classification changed: %+v", result)
+	}
+	if !containsReason(result, "TLS 1.3 握手失败") || containsReason(result, "证书链、有效期或主机名验证失败") || containsReason(result, "强制 X25519 握手失败") || containsReason(result, "ALPN 未协商 h2") {
+		t.Fatalf("TLS 1.2 failure leaked cascade reasons: %+v", result.Reasons)
 	}
 	if dials.Load() != 3 {
 		t.Fatalf("non-certificate TLS failure dials = %d, want TCP + forced PRIMARY + fallback PRIMARY", dials.Load())
@@ -1806,13 +1812,13 @@ func TestResultAndAuxiliaryClassifiers(t *testing.T) {
 	if finalStatus(result) != Fail {
 		t.Fatal("core X25519 failure should produce FAIL")
 	}
-	if status, code, _ := classifyRedirect("example.com", "443", httpOutcome{OK: true, Code: 301, Location: "/login"}); status != Warn || code != "RELATIVE" {
+	if status, code, _ := classifyRedirect("example.com", "443", httpOutcome{OK: true, Code: 301, Location: "/login"}); status != Pass || code != "RELATIVE" {
 		t.Fatalf("relative redirect classification changed: %s %s", status, code)
 	}
 	if status, code, _ := classifyRedirect("example.com", "443", httpOutcome{OK: true, Code: 301}); status != Warn || code != "NO-LOC" {
 		t.Fatalf("missing Location classification changed: %s %s", status, code)
 	}
-	if cdn, detail := detectCDN("asset.b-cdn.net", nil); cdn != "HIGH" || !strings.Contains(detail, "Bunny") {
+	if cdn, detail := detectCDN([]string{"asset.b-cdn.net"}, nil, nil, true); cdn != "HIGH" || !strings.Contains(detail, "Bunny") {
 		t.Fatalf("CNAME CDN detection changed: %s %s", cdn, detail)
 	}
 }
@@ -1853,7 +1859,7 @@ func TestClassifyRedirectEdgeCases(t *testing.T) {
 			domain:     "example.com",
 			port:       "443",
 			outcome:    httpOutcome{OK: true, Code: http.StatusFound, Location: "https://example.com./home"},
-			wantStatus: Warn, wantCode: "SAME", wantDetailPart: "同主机",
+			wantStatus: Pass, wantCode: "SAME", wantDetailPart: "同主机",
 		},
 		{
 			name:       "trailing dot on www host",
@@ -1867,7 +1873,7 @@ func TestClassifyRedirectEdgeCases(t *testing.T) {
 			domain:     "example.com",
 			port:       "443",
 			outcome:    httpOutcome{OK: true, Code: http.StatusTemporaryRedirect, Location: "https://example.com:443/home"},
-			wantStatus: Warn, wantCode: "SAME", wantDetailPart: "同主机",
+			wantStatus: Pass, wantCode: "SAME", wantDetailPart: "同主机",
 		},
 		{
 			name:       "explicit non-standard port flagged as cross/non-standard",
@@ -1895,21 +1901,21 @@ func TestClassifyRedirectEdgeCases(t *testing.T) {
 			domain:     "example.com",
 			port:       "443",
 			outcome:    httpOutcome{OK: true, Code: http.StatusSeeOther, Location: "/wiki/Help:Contents"},
-			wantStatus: Warn, wantCode: "RELATIVE", wantDetailPart: "相对路径",
+			wantStatus: Pass, wantCode: "RELATIVE", wantDetailPart: "相对路径",
 		},
 		{
 			name:       "relative path with colon in query stays RELATIVE",
 			domain:     "example.com",
 			port:       "443",
 			outcome:    httpOutcome{OK: true, Code: http.StatusFound, Location: "path?a=1:2"},
-			wantStatus: Warn, wantCode: "RELATIVE", wantDetailPart: "相对路径",
+			wantStatus: Pass, wantCode: "RELATIVE", wantDetailPart: "相对路径",
 		},
 		{
 			name:       "relative path with slash before colon stays RELATIVE",
 			domain:     "example.com",
 			port:       "443",
 			outcome:    httpOutcome{OK: true, Code: http.StatusFound, Location: "foo/bar:baz"},
-			wantStatus: Warn, wantCode: "RELATIVE", wantDetailPart: "相对路径",
+			wantStatus: Pass, wantCode: "RELATIVE", wantDetailPart: "相对路径",
 		},
 		{
 			name:       "mailto scheme is INVALID",

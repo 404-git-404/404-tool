@@ -60,6 +60,12 @@ type Resolver interface {
 	LookupCNAME(context.Context, string) (string, error)
 }
 
+// ChainResolver is an optional extension of Resolver that returns IPs together
+// with the full ordered CNAME chain observed in the DNS answer section.
+type ChainResolver interface {
+	LookupIPWithCNAMEs(ctx context.Context, network, domain string) ([]net.IP, []string, error)
+}
+
 type Config struct {
 	Concurrency           int
 	DNSConcurrency        int
@@ -91,10 +97,10 @@ func DefaultConfig() Config {
 		TCPTimeout:            2500 * time.Millisecond,
 		TLSTimeout:            4 * time.Second,
 		ReadyTimeout:          3 * time.Second,
-		HTTPTimeout:           2500 * time.Millisecond,
-		ResponseHeaderTimeout: 2 * time.Second,
+		HTTPTimeout:           6 * time.Second,
+		ResponseHeaderTimeout: 4 * time.Second,
 		DomainTimeout:         30 * time.Second,
-		Resolver:              net.DefaultResolver,
+		Resolver:              defaultResolver(),
 		DialContext:           dialer.DialContext,
 		Now:                   time.Now,
 	}
@@ -124,10 +130,10 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 }
 
 type resolvedTarget struct {
-	IPv4  []net.IP
-	IPv6  []net.IP
-	CNAME string
-	IP    net.IP
+	IPv4   []net.IP
+	IPv6   []net.IP
+	CNAMEs []string
+	IP     net.IP
 }
 
 type tlsOutcome struct {

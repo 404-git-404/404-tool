@@ -1893,8 +1893,8 @@ EOF
   assert_contains \
     'bash debian-init.sh --protocol-benchmark <SERVER_IP> --port 54036' \
     "$output" 'server output gives a 404-tool CLI placeholder command'
-  assert_contains '[11] -> [2]' "$output" \
-    'server output directs user to menu [11] -> [2]'
+  assert_contains '[5] -> [2]' "$output" \
+    'server output directs user to menu [5] -> [2]'
   assert_not_contains 'raw.githubusercontent.com' "$output" \
     'server output contains no legacy raw GitHub URL'
   assert_contains 'idle timeout before the first client session' "$output" \
