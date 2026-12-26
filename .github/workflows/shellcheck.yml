@@ -285,13 +285,13 @@ jobs:
           shellcheck \
             tests/process-helper.sh \
             debian-init.sh \
-            tests/smartdns-test.sh
+            tests/smartdns-test.sh \
+            tests/gg-status-test.sh
           shellcheck \
             tests/process-helper.sh \
             request-cloudflare-certificate.sh \
             tests/gg-status-container-test.sh \
             tests/fail2ban-test.sh \
-            tests/gg-status-test.sh \
             tests/protocol-benchmark-test.sh \
             tests/protocol-benchmark-container-test.sh \
             tests/protocol-benchmark-menu-test.sh \
