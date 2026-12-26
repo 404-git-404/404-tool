@@ -260,13 +260,14 @@ PROBE
   printf '10\n3\n' | env -u NO_COLOR TERM=xterm-256color script -qec \
     "bash \"$work/menu-probe.sh\"" /dev/null >"$work/pty-color.out"
   tr -d '\r' <"$work/pty-color.out" | grep -Fxq 'Google check reached' || fail 'menu [10] did not dispatch'
-  grep -Fq '请选择 [0-11]: ' "$work/pty-color.out" || fail 'menu prompt does not include 11'
+  grep -Fq '请选择 [0-12]: ' "$work/pty-color.out" || fail 'menu prompt does not include 12'
   has_escape "$work/pty-color.out" || fail 'PTY menu did not emit ANSI color codes'
   tr -d '\r' <"$work/pty-color.out" | strip_ansi | grep -E '^[╭│├╰]' >"$work/pty-menu-box.txt"
   [[ -s "$work/pty-menu-box.txt" ]] || fail 'PTY menu box missing'
   check_uniform_width "$work/pty-menu-box.txt" 72
   grep -Eq '^│ 10\. Google 地区检测 +│$' "$work/pty-menu-box.txt" || fail 'menu [10] must fit on one row'
   grep -Eq '^│ 11\. 双机协议测速（TCP / UDP 链路基准） +│$' "$work/pty-menu-box.txt" || fail 'menu [11] must fit on one row'
+  grep -Eq '^│ 12\. 域名检测（TLS 1\.3 / X25519 / H2） +│$' "$work/pty-menu-box.txt" || fail 'menu [12] must fit on one row'
 
   # [11] submenu box alignment at 72 columns and narrow 44 columns, and non-TTY emits no ANSI escapes.
   for pb_width in 72 44; do
@@ -302,6 +303,48 @@ PROBE
       } >"$work/pb-nontty-$pb_width.out"
       if has_escape "$work/pb-nontty-$pb_width.out"; then fail "non-TTY [11] submenu emitted ANSI escapes at $pb_width"; fi
       check_uniform_width "$work/pb-nontty-$pb_width.out" "$pb_width"
+    done
+  )
+
+  # [12] submenu box alignment at 72 columns and narrow 44 columns, and non-TTY emits no ANSI escapes.
+  for dc_width in 72 44; do
+    cat >"$work/dc-submenu-probe.sh" <<PROBE
+source "$repo/debian-init.sh"
+UI_WIDTH=$dc_width
+DOMAIN_CHECK_BIN="$work/nonexistent-domain-check"
+preflight() { echo 'unexpected preflight'; exit 91; }
+acquire_lock() { echo 'unexpected lock'; exit 92; }
+main
+PROBE
+    printf '12\n0\n0\n' | env -u NO_COLOR TERM=xterm-256color script -qec \
+      "bash \"$work/dc-submenu-probe.sh\"" /dev/null >"$work/pty-dc-$dc_width.out"
+    tr -d '\r' <"$work/pty-dc-$dc_width.out" | strip_ansi | grep -E '^[╭│├╰]' >"$work/pty-dc-$dc_width-box.txt"
+    [[ -s "$work/pty-dc-$dc_width-box.txt" ]] || fail "PTY [12] submenu box missing at width $dc_width"
+    check_uniform_width "$work/pty-dc-$dc_width-box.txt" "$dc_width"
+    grep -Fq '请选择 [0-4]: ' "$work/pty-dc-$dc_width.out" || fail "[12] submenu prompt missing at width $dc_width"
+  done
+  (
+    export NO_COLOR=1 TERM=xterm-256color
+    # shellcheck disable=SC1091
+    source "$repo/debian-init.sh"
+    trap - EXIT ERR HUP INT TERM
+    ui_init
+    DOMAIN_CHECK_BIN="$work/nonexistent-domain-check"
+    for dc_width in 72 44; do
+      UI_WIDTH=$dc_width
+      {
+        ui_box_top '域名检测（TLS 1.3 / X25519 / H2）'
+        dc_emit_status_kv
+        ui_box_sep
+        ui_menu_item 1 '检测域名（默认 24 并发）'
+        ui_menu_item 2 '高级检测（自定义并发 / 从文件读取列表）'
+        ui_menu_item 3 '查看最近 HTML 检测报告'
+        ui_menu_item 4 '安装 / 更新 / 卸载 domain-check'
+        ui_menu_item 0 '返回主菜单' "$C_DIM"
+        ui_box_bottom
+      } >"$work/dc-nontty-$dc_width.out"
+      if has_escape "$work/dc-nontty-$dc_width.out"; then fail "non-TTY [12] submenu emitted ANSI escapes at $dc_width"; fi
+      check_uniform_width "$work/dc-nontty-$dc_width.out" "$dc_width"
     done
   )
 

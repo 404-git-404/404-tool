@@ -37,10 +37,10 @@ run_menu_scenario() {
   return "$rc"
 }
 
-# 1. Main menu [0-11]: empty input and invalid input re-ask; [10] end menu loop (2 re-run, 1 main, 3 exit)
+# 1. Main menu [0-12]: empty input and invalid input re-ask; [10] end menu loop (2 re-run, 1 main, 3 exit)
 #    plus empty/invalid re-ask in [10] end menu.
 run_menu_scenario 'menu10-loop' '
-  replies=("" "   " "12" "abc" "10" "" "9" "2" "1" "10" "3")
+  replies=("" "   " "13" "abc" "10" "" "9" "2" "1" "10" "3")
   idx=0
   read_tty() {
     printf "%s\n" "$1" >>"$work/menu10-loop.prompts"
@@ -58,10 +58,10 @@ run_menu_scenario 'menu10-loop' '
   [[ "$idx" == "${#replies[@]}" ]] || fail "unused replies: $idx/${#replies[@]}"
 ' || { cat "$work/menu10-loop.out" "$work/menu10-loop.err" >&2; fail 'menu10-loop failed'; }
 [[ "$(grep -Fxc 'google-check' "$work/menu10-loop.calls")" == 3 ]] || fail '[10] did not run 3 times (initial + retry + return-then-reenter)'
-grep -Fq '请选择 [0-11]: ' "$work/menu10-loop.prompts" || fail 'main menu prompt missing [0-11]'
+grep -Fq '请选择 [0-12]: ' "$work/menu10-loop.prompts" || fail 'main menu prompt missing [0-12]'
 grep -Fq '请选择 [1-3]: ' "$work/menu10-loop.prompts" || fail '[10] end menu prompt missing [1-3]'
-grep -Fq '输入不能为空，请输入 0-11 之间的编号。' "$work/tty" || fail 'main menu did not reject empty Enter'
-grep -Fq '无效选择，请输入 0-11 之间的编号。' "$work/tty" || fail 'main menu did not reject invalid choice'
+grep -Fq '输入不能为空，请输入 0-12 之间的编号。' "$work/tty" || fail 'main menu did not reject empty Enter'
+grep -Fq '无效选择，请输入 0-12 之间的编号。' "$work/tty" || fail 'main menu did not reject invalid choice'
 grep -Fq '输入不能为空，请输入 1-3 之间的编号。' "$work/tty" || fail '[10] end menu did not reject empty Enter'
 grep -Fq '无效选择，请输入 1-3 之间的编号。' "$work/tty" || fail '[10] end menu did not reject invalid choice'
 grep -Fq '11. 双机协议测速（TCP / UDP 链路基准）' "$work/tty" || fail 'main menu missing [11] item'
@@ -521,4 +521,4 @@ CHILD
   pb_path_has_symlink_component $'/tmp/valid\n/injected' || fail 'Fix2 #6 newline path was not rejected'
 ) || fail 'P1-7/P1-9 outer validator and symlink tests failed'
 
-echo 'PASS: menu [0-11], [10] loop, [11] interactive flows, strict validation, CLI passthrough, lock isolation'
+echo 'PASS: menu [0-12], [10] loop, [11] interactive flows, strict validation, CLI passthrough, lock isolation'

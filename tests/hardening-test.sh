@@ -79,7 +79,7 @@ expect_bash_failure 'errexit probe' errexit_probe
 # Preserve the real prompt renderer before the menu tests replace read_tty.
 eval "render_$(declare -f read_tty)"
 # Actual menu, including an invalid choice and exit 0.
-for mapping in 1:quick 2:custom 3:smartdns 4:singbox 5:fail2ban 6:update 7:cleanup 8:hardening 9:reinstall 10:google-region 11:protocol-benchmark; do
+for mapping in 1:quick 2:custom 3:smartdns 4:singbox 5:fail2ban 6:update 7:cleanup 8:hardening 9:reinstall 10:google-region 11:protocol-benchmark 12:domain-check; do
   INSTALL_MODE=''
   read_tty() { printf -v "$2" '%s' "${mapping%%:*}"; }
   select_install_mode
@@ -89,7 +89,7 @@ grep -Fq '0. 退出' "$work/tty"
 grep -Fq '9. 重装为官方 Debian 13（会清空整机）' "$work/tty" || fail 'menu lacks option 9'
 (
   INSTALL_MODE='' replies=0
-  read_tty() { replies=$((replies + 1)); if (( replies == 1 )); then printf -v "$2" 12; else printf -v "$2" 3; fi; }
+  read_tty() { replies=$((replies + 1)); if (( replies == 1 )); then printf -v "$2" 13; else printf -v "$2" 3; fi; }
   select_install_mode
   [[ "$INSTALL_MODE" == smartdns && "$replies" == 2 ]]
 )

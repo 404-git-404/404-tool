@@ -99,11 +99,16 @@ BASE_ONLY=false
 INSTALL_MODE=''
 CLI_DIRECT_MODE=false
 declare -a PROTOCOL_BENCHMARK_ARGS=()
+declare -a DOMAIN_CHECK_ARGS=()
 PB_TMP_DIR=''
 PB_NEXT_ACTION=''
 PB_CHILD_PID=''
 PB_FORWARDED_SIGNAL=''
 PB_INTERACTIVE_MODE=false
+DC_TMP_DIR=''
+DC_NEXT_ACTION=''
+DC_PARSE_ERROR=''
+declare -a DC_PARSED_DOMAINS=()
 declare -a PB_MISSING_PKGS=()
 declare -a PB_HISTORY_PEERS=()
 declare -a PB_HISTORY_COUNTS=()
@@ -477,7 +482,7 @@ usage() {
   bash debian-init.sh
   bash debian-init.sh [选项]
 
-交互菜单：1 快速初始化、2 自定义初始化、3 SmartDNS、4 安装/升级 sing-box、5 Fail2ban、6 系统更新、7 清理、8 安全加固、9 重装为官方 Debian 13（会清空整机）、10 Google 地区检测、11 双机协议测速、0 退出。
+交互菜单：1 快速初始化、2 自定义初始化、3 SmartDNS、4 安装/升级 sing-box、5 Fail2ban、6 系统更新、7 清理、8 安全加固、9 重装为官方 Debian 13（会清空整机）、10 Google 地区检测、11 双机协议测速、12 域名检测、0 退出。
 选项 9 只能从菜单进入：仅 KVM + amd64（BIOS 或 UEFI，UEFI 需关闭 Secure Boot），保留当前 IPv4/IPv6 和 root 公钥，两次确认后下载校验官方安装器并重启。
 选项 4 安装或升级 sing-box，配置通过检查后才重启；完整初始化只安装 sing-box，不创建节点。
 
@@ -518,6 +523,7 @@ usage() {
   --update-only              仅系统更新，保留 sing-box/SmartDNS hold，不安装初始化工具
   --audit                    只读体检，完整报告输出到终端，不创建备份、锁或临时文件
   --protocol-benchmark ...   运行双机协议测速并透传后续全部参数（如 --server、--history、--help）
+  --domain-check ...         运行域名检测（未安装时自动下载校验）并透传后续全部参数（如 --file、--help、--version）
   --version                  显示版本并退出
   --help                     显示帮助
 EOF
@@ -644,6 +650,7 @@ cleanup() {
   restore_attrs
   [[ -z "$TMP_DIR" || ! -d "$TMP_DIR" ]] || rm -rf -- "$TMP_DIR"
   [[ -z "$PB_TMP_DIR" || ! -d "$PB_TMP_DIR" ]] || rm -rf -- "$PB_TMP_DIR"
+  [[ -z "$DC_TMP_DIR" || ! -d "$DC_TMP_DIR" ]] || rm -rf -- "$DC_TMP_DIR"
   if [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then rmdir -- "$BACKUP_DIR" 2>/dev/null || true; fi
   if [[ -d "$BACKUP_ROOT" ]]; then rmdir -- "$BACKUP_ROOT" 2>/dev/null || true; fi
   trap - EXIT
@@ -836,6 +843,12 @@ parse_args() {
         INSTALL_MODE='protocol-benchmark'
         shift
         PROTOCOL_BENCHMARK_ARGS=("$@")
+        break ;;
+      --domain-check)
+        [[ -z "$INSTALL_MODE" ]] || die '只能选择一种独立运行模式。'
+        INSTALL_MODE='domain-check'
+        shift
+        DOMAIN_CHECK_ARGS=("$@")
         break ;;
       --help|-h) usage; exit 0 ;;
       --version|-V) printf 'debian-init.sh %s\n' "$SCRIPT_VERSION"; exit 0 ;;
@@ -10339,6 +10352,982 @@ run_google_region_menu_flow() {
   done
 }
 
+dc_bin_path() {
+  local bin=${DOMAIN_CHECK_BIN:-/usr/local/bin/domain-check}
+  printf '%s' "$bin"
+}
+
+dc_release_base() {
+  local base=${DOMAIN_CHECK_RELEASE_BASE:-"https://github.com/404-git-404/404-tool/releases/download/v${SCRIPT_VERSION}"}
+  while [[ "$base" == */ && "$base" != 'https://' && "$base" != 'http://' ]]; do
+    base=${base%/}
+  done
+  printf '%s' "$base"
+}
+
+dc_cleanup_tmp() {
+  if [[ -n "$DC_TMP_DIR" && -d "$DC_TMP_DIR" ]]; then
+    rm -rf -- "$DC_TMP_DIR"
+  fi
+  DC_TMP_DIR=''
+}
+
+dc_detect_arch() {
+  local machine=''
+  machine=$(uname -m 2>/dev/null || true)
+  case "$machine" in
+    x86_64) printf 'amd64\n' ;;
+    aarch64|arm64) printf 'arm64\n' ;;
+    *)
+      warn "不支持的系统架构：${machine:-unknown}（仅支持 x86_64 / aarch64）。"
+      return 1 ;;
+  esac
+}
+
+dc_can_write_target() {
+  local bin=$1 bin_dir='' probe=''
+  if [[ -z "$bin" || "$bin" == *$'\n'* ]]; then
+    return 1
+  fi
+  if [[ "$bin" == '/usr/local/bin/domain-check' && $EUID -ne 0 ]]; then
+    return 1
+  fi
+  if [[ "$bin" == */* ]]; then
+    bin_dir=${bin%/*}
+    [[ -n "$bin_dir" ]] || bin_dir='/'
+  else
+    bin_dir='.'
+  fi
+  if [[ -L "$bin_dir" ]]; then
+    return 1
+  fi
+  probe=$bin_dir
+  while [[ ! -e "$probe" && "$probe" != '/' && "$probe" != '.' ]]; do
+    probe=${probe%/*}
+    [[ -n "$probe" ]] || probe='/'
+  done
+  [[ -d "$probe" && -w "$probe" && ! -L "$probe" ]]
+}
+
+# Print installed state as: missing | symlink | invalid | latest:<ver> | outdated:<ver>
+dc_installed_state() {
+  local bin='' ver_out='' ver=''
+  bin=$(dc_bin_path)
+  if [[ -z "$bin" || "$bin" == *$'\n'* ]]; then
+    printf 'invalid\n'
+    return 0
+  fi
+  if [[ -L "$bin" ]]; then
+    printf 'symlink\n'
+    return 0
+  fi
+  if [[ ! -e "$bin" ]]; then
+    printf 'missing\n'
+    return 0
+  fi
+  if [[ ! -f "$bin" || ! -x "$bin" ]]; then
+    printf 'outdated:unknown\n'
+    return 0
+  fi
+  ver_out=$("$bin" --version 2>/dev/null || true)
+  if [[ "$ver_out" =~ ^domain-check\ Go\ ([^[:space:]]+)\ \( ]]; then
+    ver=${BASH_REMATCH[1]}
+  else
+    ver='unknown'
+  fi
+  if [[ "$ver" == "v${SCRIPT_VERSION}" ]]; then
+    printf 'latest:%s\n' "$ver"
+  else
+    printf 'outdated:%s\n' "$ver"
+  fi
+}
+
+dc_install_or_update() {
+  local bin='' base='' arch='' asset='' proto='' bin_dir=''
+  local dc_tmp='' sums_file='' staged='' sum_line='' match_count=0
+  local ver_out='' ver_rc=0 tmp_target=''
+
+  bin=$(dc_bin_path)
+  if [[ -z "$bin" || "$bin" == *$'\n'* ]]; then
+    warn 'DOMAIN_CHECK_BIN 路径无效，已中止安装并保留现状。'
+    return 1
+  fi
+  if [[ -L "$bin" ]]; then
+    warn "${bin} 是符号链接，已拒绝覆盖并保留现状。"
+    return 1
+  fi
+  if [[ -d "$bin" ]]; then
+    warn "${bin} 是目录，已拒绝覆盖并保留现状。"
+    return 1
+  fi
+  if ! dc_can_write_target "$bin"; then
+    if [[ "$bin" == '/usr/local/bin/domain-check' && $EUID -ne 0 ]]; then
+      warn "安装 domain-check 到 ${bin} 需要 root 权限，已保留现状。"
+    else
+      warn "目标路径不可写或包含符号链接目录（${bin}），已中止安装并保留现状。"
+    fi
+    return 1
+  fi
+
+  local cmd=''
+  for cmd in curl sha256sum install mv mktemp; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+      warn "缺少必需命令 ${cmd}，无法安装 domain-check。"
+      return 1
+    fi
+  done
+
+  arch=$(dc_detect_arch) || return 1
+  asset="domain-check-linux-${arch}"
+  base=$(dc_release_base)
+
+  if [[ "$base" == https://* ]]; then
+    proto='=https'
+  elif [[ -n "${DOMAIN_CHECK_RELEASE_BASE:-}" && "$base" =~ ^http://(127\.0\.0\.1|\[::1\])(:[0-9]+)?(/.*)?$ ]]; then
+    proto='=http'
+  else
+    warn "不支持的下载地址协议（仅允许 HTTPS 或本地回环测试地址）：${base}"
+    return 1
+  fi
+
+  dc_tmp=$(mktemp -d "${TMPDIR:-/tmp}/404-tool-dc.XXXXXXXX") || {
+    warn '无法创建临时目录以下载 domain-check。'
+    return 1
+  }
+  if ! chmod 0700 -- "$dc_tmp"; then
+    rm -rf -- "$dc_tmp"
+    warn '无法设置临时目录权限，已中止安装。'
+    return 1
+  fi
+  DC_TMP_DIR=$dc_tmp
+
+  sums_file="$dc_tmp/SHA256SUMS"
+  staged="$dc_tmp/$asset"
+  log "正在下载 domain-check v${SCRIPT_VERSION}（${arch}）与 SHA256SUMS..."
+  if ! curl -fsSL --connect-timeout 15 --max-time 120 --proto "$proto" --proto-redir "$proto" \
+      --output "$sums_file" "${base}/SHA256SUMS"; then
+    warn "下载 SHA256SUMS 失败（${base}/SHA256SUMS），已保留现状。"
+    dc_cleanup_tmp
+    return 1
+  fi
+  if ! curl -fsSL --connect-timeout 15 --max-time 120 --proto "$proto" --proto-redir "$proto" \
+      --output "$staged" "${base}/${asset}"; then
+    warn "下载 ${asset} 失败（${base}/${asset}），已保留现状。"
+    dc_cleanup_tmp
+    return 1
+  fi
+
+  local line=''
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" =~ ^[0-9A-Fa-f]{64}\ \ ${asset}$ ]]; then
+      sum_line=$line
+      match_count=$((match_count + 1))
+    fi
+  done <"$sums_file"
+
+  if (( match_count != 1 )); then
+    warn "SHA256SUMS 校验行匹配异常（期望 1 行 ${asset}，实际 ${match_count} 行），已中止安装并保留现状。"
+    dc_cleanup_tmp
+    return 1
+  fi
+
+  if ! (cd -- "$dc_tmp" && printf '%s\n' "$sum_line" | sha256sum -c - >/dev/null 2>&1); then
+    warn "${asset} SHA-256 校验失败，已中止安装并保留现状。"
+    dc_cleanup_tmp
+    return 1
+  fi
+
+  if ! chmod 0755 -- "$staged"; then
+    warn '无法为暂存二进制设置可执行权限，已中止安装并保留现状。'
+    dc_cleanup_tmp
+    return 1
+  fi
+
+  if ver_out=$("$staged" --version 2>&1); then
+    ver_rc=0
+  else
+    ver_rc=$?
+  fi
+  if (( ver_rc != 0 )) || [[ "$ver_out" != *"domain-check Go v${SCRIPT_VERSION} ("* ]]; then
+    warn "暂存二进制版本校验失败（期望包含 domain-check Go v${SCRIPT_VERSION} (），已中止安装并保留现状。"
+    dc_cleanup_tmp
+    return 1
+  fi
+
+  if [[ "$bin" == */* ]]; then
+    bin_dir=${bin%/*}
+    [[ -n "$bin_dir" ]] || bin_dir='/'
+  else
+    bin_dir='.'
+  fi
+  if [[ ! -d "$bin_dir" ]]; then
+    if ! install -d -m 0755 -- "$bin_dir"; then
+      warn "无法创建目标目录 ${bin_dir}，已中止安装并保留现状。"
+      dc_cleanup_tmp
+      return 1
+    fi
+  fi
+  if [[ -L "$bin" ]]; then
+    warn "${bin} 在安装前变为符号链接，已拒绝覆盖并保留现状。"
+    dc_cleanup_tmp
+    return 1
+  fi
+
+  tmp_target="${bin}.tmp.$$"
+  if [[ -L "$tmp_target" ]]; then
+    warn "临时目标路径 ${tmp_target} 是符号链接，已中止安装并保留现状。"
+    dc_cleanup_tmp
+    return 1
+  fi
+  if ! install -m 0755 -- "$staged" "$tmp_target"; then
+    rm -f -- "$tmp_target" 2>/dev/null || true
+    warn "写入临时二进制 ${tmp_target} 失败，已中止安装并保留现状。"
+    dc_cleanup_tmp
+    return 1
+  fi
+  if ! mv -f -- "$tmp_target" "$bin"; then
+    rm -f -- "$tmp_target" 2>/dev/null || true
+    warn "原子替换 ${bin} 失败，已保留现状。"
+    dc_cleanup_tmp
+    return 1
+  fi
+
+  dc_cleanup_tmp
+  log "已安装并校验 domain-check v${SCRIPT_VERSION}（${bin}）。"
+  return 0
+}
+
+dc_uninstall_binary() {
+  local bin='' bin_dir=''
+  bin=$(dc_bin_path)
+  if [[ -z "$bin" || "$bin" == *$'\n'* ]]; then
+    warn 'DOMAIN_CHECK_BIN 路径无效，已取消卸载。'
+    return 1
+  fi
+  if [[ -L "$bin" ]]; then
+    warn "${bin} 是符号链接，已拒绝删除。"
+    return 1
+  fi
+  if [[ ! -e "$bin" ]]; then
+    log "domain-check 当前未安装（${bin} 不存在）。"
+    return 0
+  fi
+  if [[ ! -f "$bin" ]]; then
+    warn "${bin} 不是普通文件，已拒绝删除。"
+    return 1
+  fi
+  if ! ask_yes_no "确认卸载 ${bin}？（保留 HTML 历史报告）" false; then
+    log '已取消卸载 domain-check。'
+    return 0
+  fi
+  if [[ "$bin" == '/usr/local/bin/domain-check' && $EUID -ne 0 ]]; then
+    warn "卸载 ${bin} 需要 root 权限。"
+    return 1
+  fi
+  if [[ "$bin" == */* ]]; then
+    bin_dir=${bin%/*}
+    [[ -n "$bin_dir" ]] || bin_dir='/'
+  else
+    bin_dir='.'
+  fi
+  if [[ ! -w "$bin_dir" ]]; then
+    warn "目标目录不可写，无法卸载 ${bin}。"
+    return 1
+  fi
+  if [[ -L "$bin" || ! -f "$bin" ]]; then
+    warn "${bin} 状态已变化，已拒绝删除。"
+    return 1
+  fi
+  if ! rm -f -- "$bin" || [[ -e "$bin" || -L "$bin" ]]; then
+    warn "卸载 ${bin} 失败。"
+    return 1
+  fi
+  log "已卸载 domain-check（${bin}），历史 HTML 报告已保留（${HOME:-~}/domain-check-logs）。"
+  return 0
+}
+
+dc_valid_domain() {
+  local domain=$1 label=''
+  local -a labels=()
+  local LC_ALL=C
+  (( ${#domain} >= 3 && ${#domain} <= 253 )) || return 1
+  [[ "$domain" == *.* && "$domain" != .* && "$domain" != *. && "$domain" != *..* ]] || return 1
+  [[ "$domain" =~ ^[a-z0-9.-]+$ ]] || return 1
+  [[ "$domain" =~ [^0-9.] ]] || return 1
+  local IFS='.'
+  read -r -a labels <<<"$domain"
+  for label in "${labels[@]}"; do
+    (( ${#label} >= 1 && ${#label} <= 63 )) || return 1
+    [[ "$label" != -* && "$label" != *- ]] || return 1
+  done
+  return 0
+}
+
+dc_format_invalid_token() {
+  local raw=$1 truncated='' out='' dc_ch='' i=0 len=0 byte=0
+  local LC_ALL=C.UTF-8
+  if (( ${#raw} > 80 )); then
+    truncated="${raw:0:80}..."
+  else
+    truncated=$raw
+  fi
+  LC_ALL=C
+  len=${#truncated}
+  for (( i = 0; i < len; i++ )); do
+    dc_ch=${truncated:i:1}
+    if [[ "$dc_ch" == [[:cntrl:]] ]]; then
+      printf -v byte '%d' "'$dc_ch"
+      printf -v dc_ch '\\x%02x' "$byte"
+    elif [[ "$dc_ch" == "\\" || "$dc_ch" == '"' ]]; then
+      dc_ch="\\$dc_ch"
+    fi
+    out+=$dc_ch
+  done
+  printf '"%s"' "$out"
+}
+
+dc_parse_domains() {
+  local raw=$1
+  DC_PARSED_DOMAINS=()
+  DC_PARSE_ERROR=''
+  local -a invalid_tokens=() segs=()
+  local -A seen=()
+  local cleaned='' chunk='' lower='' host='' seg='' orig_seg=''
+
+  cleaned=${raw//，/$'\n'}
+  cleaned=${cleaned//,/$'\n'}
+  cleaned=${cleaned//$'\r'/$'\n'}
+  cleaned=${cleaned//$'\t'/$'\n'}
+  cleaned=${cleaned// /$'\n'}
+
+  while IFS= read -r chunk; do
+    chunk=$(pb_trim "$chunk")
+    [[ -n "$chunk" ]] || continue
+    lower=${chunk,,}
+    if [[ "$lower" == http://* || "$lower" == https://* ]]; then
+      host=${lower#http://}
+      host=${host#https://}
+      host=${host%%/*}
+      host=${host%%\?*}
+      host=${host%%#*}
+      if [[ -z "$host" ]] || ! dc_valid_domain "$host"; then
+        invalid_tokens+=("$chunk")
+      elif [[ -z "${seen[$host]+x}" ]]; then
+        seen[$host]=1
+        DC_PARSED_DOMAINS+=("$host")
+      fi
+    else
+      segs=()
+      IFS='/' read -r -a segs <<<"$lower"
+      for seg in "${segs[@]}"; do
+        seg=$(pb_trim "$seg")
+        [[ -n "$seg" ]] || continue
+        orig_seg=$seg
+        seg=${seg%%\?*}
+        seg=${seg%%#*}
+        if [[ -z "$seg" ]] || ! dc_valid_domain "$seg"; then
+          invalid_tokens+=("$orig_seg")
+        elif [[ -z "${seen[$seg]+x}" ]]; then
+          seen[$seg]=1
+          DC_PARSED_DOMAINS+=("$seg")
+        fi
+      done
+    fi
+  done <<<"$cleaned"
+
+  if (( ${#invalid_tokens[@]} > 0 )); then
+    local shown='' dc_idx=0 limit=${#invalid_tokens[@]}
+    if (( limit > 5 )); then limit=5; fi
+    for (( dc_idx = 0; dc_idx < limit; dc_idx++ )); do
+      if (( dc_idx > 0 )); then shown+='、'; fi
+      shown+=$(dc_format_invalid_token "${invalid_tokens[dc_idx]}")
+    done
+    if (( ${#invalid_tokens[@]} > 5 )); then
+      shown+=" 等共 ${#invalid_tokens[@]} 项"
+    fi
+    DC_PARSED_DOMAINS=()
+    DC_PARSE_ERROR="包含非法域名：${shown}"
+    return 1
+  fi
+
+  if (( ${#DC_PARSED_DOMAINS[@]} == 0 )); then
+    DC_PARSE_ERROR='未解析到有效域名，请重新输入。'
+    return 1
+  fi
+
+  if (( ${#DC_PARSED_DOMAINS[@]} > 10000 )); then
+    DC_PARSED_DOMAINS=()
+    DC_PARSE_ERROR='域名数量超过上限（最多 10000 个）。'
+    return 1
+  fi
+  return 0
+}
+
+dc_validate_domain_file() {
+  local path=$1
+  if [[ -z "$path" ]]; then
+    printf '文件路径不能为空。\n' >/dev/tty
+    return 1
+  fi
+  if [[ "$path" == *$'\n'* ]]; then
+    printf '文件路径不能包含换行符。\n' >/dev/tty
+    return 1
+  fi
+  if [[ "$path" == '-' ]]; then
+    printf '请输入普通文本文件路径，不能为 -。\n' >/dev/tty
+    return 1
+  fi
+  if [[ -d "$path" ]]; then
+    printf '目标路径是目录而非文本文件：%s\n' "$(dc_format_invalid_token "$path")" >/dev/tty
+    return 1
+  fi
+  if [[ ! -f "$path" ]]; then
+    printf '文件不存在或不是普通文件：%s\n' "$(dc_format_invalid_token "$path")" >/dev/tty
+    return 1
+  fi
+  if [[ ! -r "$path" ]]; then
+    printf '文件不可读：%s\n' "$(dc_format_invalid_token "$path")" >/dev/tty
+    return 1
+  fi
+  return 0
+}
+
+dc_ensure_ready_interactive() {
+  local bin='' state='' ver=''
+  bin=$(dc_bin_path)
+  state=$(dc_installed_state)
+  case "$state" in
+    invalid)
+      warn 'DOMAIN_CHECK_BIN 路径无效。'
+      return 1 ;;
+    symlink)
+      warn "${bin} 是符号链接，已拒绝使用。"
+      return 1 ;;
+    missing)
+      dc_install_or_update || return 1
+      return 0 ;;
+    latest:*)
+      return 0 ;;
+    outdated:*)
+      ver=${state#outdated:}
+      if ask_yes_no "检测到当前版本为 ${ver}，是否更新到 v${SCRIPT_VERSION}？" false; then
+        if ! dc_install_or_update; then
+          warn "更新失败，将继续使用当前版本（${ver}）。"
+        fi
+      fi
+      if [[ -L "$bin" || ! -f "$bin" || ! -x "$bin" ]]; then
+        warn "当前二进制不可执行：${bin}"
+        return 1
+      fi
+      return 0 ;;
+  esac
+}
+
+dc_exec_stdin_domains() {
+  local concurrency=${1:-} ready_concurrency=${2:-}
+  local bin='' payload='' rc=0
+  local -a env_args=()
+  bin=$(dc_bin_path)
+  if [[ -L "$bin" || ! -f "$bin" || ! -x "$bin" ]]; then
+    warn "domain-check 不可用：${bin}"
+    return 1
+  fi
+  printf -v payload '%s\n' "${DC_PARSED_DOMAINS[@]}"
+  payload=${payload%$'\n'}
+  if [[ -n "$concurrency" ]]; then env_args+=("DOMAIN_CHECK_CONCURRENCY=$concurrency"); fi
+  if [[ -n "$ready_concurrency" ]]; then env_args+=("DOMAIN_CHECK_READY_CONCURRENCY=$ready_concurrency"); fi
+  if (( ${#env_args[@]} > 0 )); then
+    if env "${env_args[@]}" "$bin" --file - <<<"$payload"; then
+      rc=0
+    else
+      rc=$?
+    fi
+  else
+    if "$bin" --file - <<<"$payload"; then
+      rc=0
+    else
+      rc=$?
+    fi
+  fi
+  if (( rc == 0 )); then
+    log '域名检测已完成（全部通过或仅含提示）。'
+  elif (( rc == 1 )); then
+    log '域名检测已完成（部分域名未通过，请查看上方表格与明细）。'
+  else
+    warn "域名检测异常结束（退出码 ${rc}）。"
+  fi
+  return 0
+}
+
+dc_exec_file_domains() {
+  local file_path=$1 concurrency=${2:-} ready_concurrency=${3:-}
+  local bin='' rc=0
+  local -a env_args=()
+  bin=$(dc_bin_path)
+  if [[ -L "$bin" || ! -f "$bin" || ! -x "$bin" ]]; then
+    warn "domain-check 不可用：${bin}"
+    return 1
+  fi
+  if [[ -n "$concurrency" ]]; then env_args+=("DOMAIN_CHECK_CONCURRENCY=$concurrency"); fi
+  if [[ -n "$ready_concurrency" ]]; then env_args+=("DOMAIN_CHECK_READY_CONCURRENCY=$ready_concurrency"); fi
+  if (( ${#env_args[@]} > 0 )); then
+    if env "${env_args[@]}" "$bin" --file "$file_path"; then
+      rc=0
+    else
+      rc=$?
+    fi
+  else
+    if "$bin" --file "$file_path"; then
+      rc=0
+    else
+      rc=$?
+    fi
+  fi
+  if (( rc == 0 )); then
+    log '域名检测已完成（全部通过或仅含提示）。'
+  elif (( rc == 1 )); then
+    log '域名检测已完成（部分域名未通过，请查看上方表格与明细）。'
+  else
+    warn "域名检测异常结束（退出码 ${rc}）。"
+  fi
+  return 0
+}
+
+dc_show_post_run_box() {
+  local title=$1
+  if ui_tty_writable; then
+    ui_use_target tty
+    {
+      printf '\n'
+      ui_box_top "$title"
+      ui_menu_item 1 '回到主菜单'
+      ui_menu_item 2 '回到子菜单'
+      ui_menu_item 3 '退出' "$C_DIM"
+      ui_box_bottom
+    } >/dev/tty
+    ui_use_target out
+  fi
+}
+
+dc_post_run_menu() {
+  local title=$1 choice=''
+  dc_show_post_run_box "$title"
+  pb_read_choice '请选择 [1-3]: ' choice 1 3
+  case "$choice" in
+    1) DC_NEXT_ACTION='main' ;;
+    2) DC_NEXT_ACTION='submenu' ;;
+    3) DC_NEXT_ACTION='exit' ;;
+  esac
+}
+
+dc_read_domains_loop() {
+  local raw=''
+  while true; do
+    read_tty '请输入域名（支持 /、空格或逗号分隔，自动去除 https://，输入 0 返回）: ' raw
+    raw=$(pb_trim "$raw")
+    if [[ -z "$raw" ]]; then
+      printf '输入不能为空，请输入域名或输入 0 返回。\n' >/dev/tty
+      continue
+    fi
+    if [[ "$raw" == '0' ]]; then
+      return 1
+    fi
+    if dc_parse_domains "$raw"; then
+      return 0
+    fi
+    printf '%s，请重新输入。\n' "$DC_PARSE_ERROR" >/dev/tty
+  done
+}
+
+dc_run_manual_loop() {
+  local concurrency=${1:-} ready_concurrency=${2:-} raw=''
+  while true; do
+    dc_exec_stdin_domains "$concurrency" "$ready_concurrency"
+    dc_show_post_run_box '域名检测已结束'
+    while true; do
+      read_tty '请选择 [1-3] 或直接输入域名继续检测: ' raw
+      raw=$(pb_trim "$raw")
+      if [[ -z "$raw" ]]; then
+        printf '输入不能为空，请选择 1-3 或直接输入域名。\n' >/dev/tty
+        continue
+      fi
+      case "$raw" in
+        1) DC_NEXT_ACTION='main'; return 0 ;;
+        2) DC_NEXT_ACTION='submenu'; return 0 ;;
+        3) DC_NEXT_ACTION='exit'; return 0 ;;
+        *)
+          if dc_parse_domains "$raw"; then
+            break
+          fi
+          printf '无效选择或非法域名（%s），请重新输入。\n' "$DC_PARSE_ERROR" >/dev/tty ;;
+      esac
+    done
+  done
+}
+
+dc_flow_quick() {
+  if ! dc_ensure_ready_interactive; then
+    DC_NEXT_ACTION='submenu'
+    return 0
+  fi
+  if ! dc_read_domains_loop; then
+    DC_NEXT_ACTION='submenu'
+    return 0
+  fi
+  dc_run_manual_loop '' ''
+}
+
+dc_read_concurrency() {
+  local title=$1 default_label=$2 custom_label=$3 custom_prompt=$4 default_val=$5 out_var=$6
+  local choice='' raw=''
+  if ui_tty_writable; then
+    ui_use_target tty
+    {
+      printf '\n'
+      ui_box_top "$title"
+      ui_menu_item 1 "$default_label"
+      ui_menu_item 2 "$custom_label"
+      ui_menu_item 0 '返回上级菜单' "$C_DIM"
+      ui_box_bottom
+    } >/dev/tty
+    ui_use_target out
+  fi
+  pb_read_choice '请选择 [0-2]: ' choice 0 2
+  case "$choice" in
+    0) return 1 ;;
+    1) printf -v "${out_var?}" '%s' "$default_val"; return 0 ;;
+    2)
+      while true; do
+        read_tty "$custom_prompt" raw
+        raw=$(pb_trim "$raw")
+        if [[ -z "$raw" ]]; then
+          printf '输入不能为空，请输入 1-256 之间的整数。\n' >/dev/tty
+          continue
+        fi
+        if pb_uint_in_range "$raw" 1 256; then
+          printf -v "${out_var?}" '%s' "$(pb_normalize_uint "$raw")"
+          return 0
+        fi
+        printf '并发数无效，请输入 1-256 之间的整数。\n' >/dev/tty
+      done ;;
+  esac
+}
+
+dc_flow_advanced() {
+  local choice='' source_mode='' concurrency='24' ready_concurrency='4' raw='' file_path=''
+  if ! dc_ensure_ready_interactive; then
+    DC_NEXT_ACTION='submenu'
+    return 0
+  fi
+
+  if ui_tty_writable; then
+    ui_use_target tty
+    {
+      printf '\n'
+      ui_box_top '高级检测 · 选择域名来源'
+      ui_menu_item 1 '手动输入域名'
+      ui_menu_item 2 '从文本文件读取（每行一个，支持 # 注释）'
+      ui_menu_item 0 '返回上级菜单' "$C_DIM"
+      ui_box_bottom
+    } >/dev/tty
+    ui_use_target out
+  fi
+  pb_read_choice '请选择 [0-2]: ' choice 0 2
+  if [[ "$choice" == '0' ]]; then
+    DC_NEXT_ACTION='submenu'
+    return 0
+  fi
+  source_mode=$choice
+
+  if ! dc_read_concurrency \
+      '高级检测 · 设置总并发数' \
+      '使用默认（24 并发）' \
+      '自定义总并发（1-256）' \
+      '请输入总并发数（1-256）: ' \
+      '24' concurrency; then
+    DC_NEXT_ACTION='submenu'
+    return 0
+  fi
+
+  if ! dc_read_concurrency \
+      '高级检测 · 设置 READY 并发数' \
+      '使用默认（4 并发）' \
+      '自定义 READY 并发（1-256）' \
+      '请输入 READY 并发数（1-256）: ' \
+      '4' ready_concurrency; then
+    DC_NEXT_ACTION='submenu'
+    return 0
+  fi
+
+  if [[ "$source_mode" == '1' ]]; then
+    if ! dc_read_domains_loop; then
+      DC_NEXT_ACTION='submenu'
+      return 0
+    fi
+    dc_run_manual_loop "$concurrency" "$ready_concurrency"
+    return 0
+  fi
+
+  while true; do
+    read_tty '请输入域名文本文件路径（输入 0 返回）: ' raw
+    raw=$(pb_trim "$raw")
+    if [[ -z "$raw" ]]; then
+      printf '输入不能为空，请输入域名文本文件路径或输入 0 返回。\n' >/dev/tty
+      continue
+    fi
+    if [[ "$raw" == '0' ]]; then
+      DC_NEXT_ACTION='submenu'
+      return 0
+    fi
+    if dc_validate_domain_file "$raw"; then
+      file_path=$raw
+      break
+    fi
+  done
+
+  while true; do
+    dc_exec_file_domains "$file_path" "$concurrency" "$ready_concurrency"
+    dc_show_post_run_box '域名检测已结束'
+    while true; do
+      read_tty '请选择 [1-3] 或直接输入新的域名文件路径继续检测: ' raw
+      raw=$(pb_trim "$raw")
+      if [[ -z "$raw" ]]; then
+        printf '输入不能为空，请选择 1-3 或输入新的域名文件路径。\n' >/dev/tty
+        continue
+      fi
+      case "$raw" in
+        1) DC_NEXT_ACTION='main'; return 0 ;;
+        2) DC_NEXT_ACTION='submenu'; return 0 ;;
+        3) DC_NEXT_ACTION='exit'; return 0 ;;
+        *)
+          if dc_validate_domain_file "$raw"; then
+            file_path=$raw
+            break
+          fi ;;
+      esac
+    done
+  done
+}
+
+dc_format_bytes() {
+  local bytes=$1 whole=0 tenth=0
+  if [[ ! "$bytes" =~ ^[0-9]+$ ]]; then
+    printf '%s B' "$bytes"
+    return 0
+  fi
+  if (( bytes < 1024 )); then
+    printf '%s B' "$bytes"
+  elif (( bytes < 1048576 )); then
+    whole=$(( bytes / 1024 ))
+    tenth=$(( (bytes % 1024) * 10 / 1024 ))
+    printf '%d.%d KiB' "$whole" "$tenth"
+  else
+    whole=$(( bytes / 1048576 ))
+    tenth=$(( (bytes % 1048576) * 10 / 1048576 ))
+    printf '%d.%d MiB' "$whole" "$tenth"
+  fi
+}
+
+dc_flow_reports() {
+  local home_dir=${HOME:-} log_dir='' f='' base='' mtime='' size='' human_size=''
+  local -a entries=() sorted=()
+  local count=0 dc_idx=0
+
+  if [[ -z "$home_dir" || "$home_dir" != /* || "$home_dir" == *$'\n'* ]]; then
+    warn '当前 HOME 路径无效，无法读取 HTML 检测报告目录。'
+    dc_post_run_menu 'HTML 报告查看已结束'
+    return 0
+  fi
+
+  local norm_home=''
+  norm_home=$(pb_normalize_dir_path "$home_dir")
+  if [[ "$norm_home" == '/' ]]; then
+    log_dir='/domain-check-logs'
+  else
+    log_dir="${norm_home}/domain-check-logs"
+  fi
+  if pb_path_has_symlink_component "$log_dir"; then
+    warn "检测到报告目录包含符号链接或非法路径，已拒绝读取：${log_dir}"
+    dc_post_run_menu 'HTML 报告查看已结束'
+    return 0
+  fi
+
+  if [[ ! -e "$log_dir" ]]; then
+    if ui_tty_writable; then
+      ui_use_target tty
+      {
+        printf '\n'
+        ui_box_top '最近 HTML 检测报告'
+        ui_box_line "当前暂无 HTML 检测报告（目录尚未创建：${log_dir}）。"
+        ui_box_bottom
+      } >/dev/tty
+      ui_use_target out
+    fi
+    dc_post_run_menu 'HTML 报告查看已结束'
+    return 0
+  fi
+
+  if [[ ! -d "$log_dir" ]]; then
+    warn "报告路径不是目录：${log_dir}"
+    dc_post_run_menu 'HTML 报告查看已结束'
+    return 0
+  fi
+
+  shopt -s nullglob
+  for f in "$log_dir"/domain-check-*.html; do
+    [[ ! -L "$f" && -f "$f" ]] || continue
+    base=${f##*/}
+    [[ "$base" != *$'\n'* ]] || continue
+    mtime=$(stat -c '%Y' -- "$f" 2>/dev/null) || continue
+    size=$(stat -c '%s' -- "$f" 2>/dev/null) || continue
+    entries+=("${mtime}"$'\t'"${size}"$'\t'"${base}")
+  done
+  shopt -u nullglob
+
+  if (( ${#entries[@]} > 0 )); then
+    while IFS=$'\t' read -r mtime size base; do
+      [[ -n "$base" ]] || continue
+      count=$((count + 1))
+      if (( count <= 10 )); then
+        sorted+=("${size}"$'\t'"${base}")
+      fi
+    done < <(printf '%s\n' "${entries[@]}" | LC_ALL=C sort -t $'\t' -k1,1nr -k3,3r)
+  fi
+
+  if ui_tty_writable; then
+    ui_use_target tty
+    {
+      printf '\n'
+      ui_box_top '最近 HTML 检测报告（最多 10 份）'
+      ui_box_kv '报告目录 : ' "$log_dir"
+      ui_box_sep
+      if (( ${#sorted[@]} == 0 )); then
+        ui_box_line '当前暂无 HTML 检测报告。'
+      else
+        for (( dc_idx = 0; dc_idx < ${#sorted[@]}; dc_idx++ )); do
+          size=${sorted[dc_idx]%%$'\t'*}
+          base=${sorted[dc_idx]#*$'\t'}
+          human_size=$(dc_format_bytes "$size")
+          ui_box_line "$((dc_idx + 1)). ${base}（${human_size}）"
+        done
+      fi
+      ui_box_bottom
+    } >/dev/tty
+    ui_use_target out
+  fi
+
+  dc_post_run_menu 'HTML 报告查看已结束'
+}
+
+dc_emit_status_kv() {
+  local bin='' state='' ver=''
+  bin=$(dc_bin_path)
+  state=$(dc_installed_state)
+  case "$state" in
+    missing)
+      ui_box_kv '当前状态 : ' "未安装（开始检测时自动下载校验 v$SCRIPT_VERSION）" true ;;
+    latest:*)
+      ui_box_kv '当前状态 : ' "已安装 v$SCRIPT_VERSION（${bin}）" ;;
+    outdated:*)
+      ver=${state#outdated:}
+      ui_box_kv '当前状态 : ' "已安装 ${ver}（可更新至 v$SCRIPT_VERSION）" true ;;
+    symlink)
+      ui_box_kv '当前状态 : ' "异常（${bin} 为符号链接，已拒绝使用）" true ;;
+    *)
+      ui_box_kv '当前状态 : ' '异常（DOMAIN_CHECK_BIN 路径无效）' true ;;
+  esac
+}
+
+dc_flow_manage() {
+  local choice=''
+  if ui_tty_writable; then
+    ui_use_target tty
+    {
+      printf '\n'
+      ui_box_top '安装 / 更新 / 卸载 domain-check'
+      dc_emit_status_kv
+      ui_box_sep
+      ui_menu_item 1 "安装 / 更新到 v$SCRIPT_VERSION（校验 SHA256SUMS）"
+      ui_menu_item 2 '卸载 domain-check（保留 HTML 历史报告）'
+      ui_menu_item 0 '返回上级菜单' "$C_DIM"
+      ui_box_bottom
+    } >/dev/tty
+    ui_use_target out
+  fi
+  pb_read_choice '请选择 [0-2]: ' choice 0 2
+  case "$choice" in
+    0) DC_NEXT_ACTION='submenu'; return 0 ;;
+    1)
+      dc_install_or_update || true
+      dc_post_run_menu 'domain-check 安装/更新已结束' ;;
+    2)
+      dc_uninstall_binary || true
+      dc_post_run_menu 'domain-check 卸载已结束' ;;
+  esac
+}
+
+run_domain_check_menu() {
+  local choice=''
+  while true; do
+    DC_NEXT_ACTION=''
+    if ui_tty_writable; then
+      ui_use_target tty
+      {
+        printf '\n'
+        ui_box_top '域名检测（TLS 1.3 / X25519 / H2）'
+        dc_emit_status_kv
+        ui_box_sep
+        ui_menu_item 1 '检测域名（默认 24 并发）'
+        ui_menu_item 2 '高级检测（自定义并发 / 从文件读取列表）'
+        ui_menu_item 3 '查看最近 HTML 检测报告'
+        ui_menu_item 4 '安装 / 更新 / 卸载 domain-check'
+        ui_menu_item 0 '返回主菜单' "$C_DIM"
+        ui_box_bottom
+      } >/dev/tty
+      ui_use_target out
+    fi
+    pb_read_choice '请选择 [0-4]: ' choice 0 4
+    case "$choice" in
+      0) INSTALL_MODE=''; return 0 ;;
+      1) dc_flow_quick ;;
+      2) dc_flow_advanced ;;
+      3) dc_flow_reports ;;
+      4) dc_flow_manage ;;
+    esac
+    case "$DC_NEXT_ACTION" in
+      main) INSTALL_MODE=''; return 0 ;;
+      exit) return 1 ;;
+      *) continue ;;
+    esac
+  done
+}
+
+run_domain_check_cli() {
+  local bin='' rc=0
+  bin=$(dc_bin_path)
+  if [[ -z "$bin" || "$bin" == *$'\n'* ]]; then
+    warn 'DOMAIN_CHECK_BIN 路径无效。'
+    return 1
+  fi
+  if [[ -L "$bin" ]]; then
+    warn "${bin} 是符号链接，已拒绝执行。"
+    return 1
+  fi
+  if [[ ! -f "$bin" || ! -x "$bin" ]]; then
+    dc_install_or_update || return 1
+  fi
+  if [[ -L "$bin" || ! -f "$bin" || ! -x "$bin" ]]; then
+    warn "domain-check 不可执行：${bin}"
+    return 1
+  fi
+  if "$bin" "$@"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  return "$rc"
+}
+
 select_install_mode() {
   [[ -z "$INSTALL_MODE" ]] || return 0
   local choice=''
@@ -10359,15 +11348,16 @@ select_install_mode() {
         ui_menu_item 9 '重装为官方 Debian 13（会清空整机）' "${C_BOLD}${C_RED}"
         ui_menu_item 10 'Google 地区检测'
         ui_menu_item 11 '双机协议测速（TCP / UDP 链路基准）'
+        ui_menu_item 12 '域名检测（TLS 1.3 / X25519 / H2）'
         ui_menu_item 0 '退出' "$C_DIM"
         ui_box_bottom
       } >/dev/tty
       ui_use_target out
     fi
-    read_tty '请选择 [0-11]: ' choice
+    read_tty '请选择 [0-12]: ' choice
     choice=$(pb_trim "$choice")
     if [[ -z "$choice" ]]; then
-      printf '输入不能为空，请输入 0-11 之间的编号。\n' >/dev/tty
+      printf '输入不能为空，请输入 0-12 之间的编号。\n' >/dev/tty
       continue
     fi
     case "$choice" in
@@ -10383,7 +11373,8 @@ select_install_mode() {
       9) INSTALL_MODE=reinstall; return 0 ;;
       10) INSTALL_MODE=google-region; return 0 ;;
       11) INSTALL_MODE='protocol-benchmark'; return 0 ;;
-      *) printf '无效选择，请输入 0-11 之间的编号。\n' >/dev/tty ;;
+      12) INSTALL_MODE='domain-check'; return 0 ;;
+      *) printf '无效选择，请输入 0-12 之间的编号。\n' >/dev/tty ;;
     esac
   done
 }
@@ -13448,6 +14439,16 @@ main() {
       trap - ERR
       return "$pb_rc"
     fi
+    if [[ "$INSTALL_MODE" == domain-check ]]; then
+      local dc_rc=0
+      if run_domain_check_cli "${DOMAIN_CHECK_ARGS[@]+"${DOMAIN_CHECK_ARGS[@]}"}"; then
+        dc_rc=0
+      else
+        dc_rc=$?
+      fi
+      trap - ERR
+      return "$dc_rc"
+    fi
     dispatch_install_mode
     return $?
   fi
@@ -13461,6 +14462,9 @@ main() {
         ;;
       protocol-benchmark)
         run_protocol_benchmark_menu || return 0
+        ;;
+      domain-check)
+        run_domain_check_menu || return 0
         ;;
       *)
         dispatch_install_mode
